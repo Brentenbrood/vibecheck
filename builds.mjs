@@ -141,7 +141,7 @@ export async function buildSession({ session, project, data, git }) {
       'create', '--name', container, '--label', 'homelab.vibecheck.build=true',
       '--memory', '4g', '--memory-swap', '4g', '--cpus', '2', '--pids-limit', '256',
       '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,size=1g', '--env', 'HOME=/tmp',
+      '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=1g', '--env', 'HOME=/tmp',
       '--env', 'NODE_OPTIONS=--max-old-space-size=3072',
       '--log-driver', 'none', '--user', '0:0',
       '--mount', 'type=bind,source=' + hostWorkspace + ',target=/work', '--workdir', '/work',
