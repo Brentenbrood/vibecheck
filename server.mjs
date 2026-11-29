@@ -1,0 +1,434 @@
+import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdir, readFile, rm, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { extname, join, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { buildSession, clearBuilds, log, logError, run, stopBuildContainer } from './builds.mjs';
+
+const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
+
+const env = name => process.env['VIBECHECK_' + name] ?? process.env['SUPPORT_' + name];
+const hostValue = env('HOST');
+const hostsValue = env('HOSTS');
+const previewValue = env('PREVIEW_DOMAIN');
+const previewsValue = env('PREVIEW_DOMAINS');
+const port = env('PUBLIC_PORT') ?? '8443';
+const data = env('DATA_DIR');
+const tokenValue = env('GITHUB_TOKEN');
+const tokenFile = env('GITHUB_TOKEN_FILE');
+const domainPattern = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/;
+const list = (...values) => [...new Set(values
+  .filter(Boolean)
+  .flatMap(value => value.split(','))
+  .map(value => value.trim().toLowerCase())
+  .filter(Boolean))];
+const dashboardHosts = list(hostsValue, hostValue);
+const previewDomains = list(previewsValue, previewValue);
+if (!dashboardHosts.length || !previewDomains.length
+    || dashboardHosts.some(host => !domainPattern.test(host))
+    || previewDomains.some(domain => !domainPattern.test(domain))
+    || dashboardHosts.some(host => previewDomains.some(domain => host === domain || host.endsWith('.' + domain)))
+    || !data) {
+  throw new Error('Configure one or more dashboard hostnames and separate preview domains.');
+}
+const authority = hostname => port === '443' ? hostname : hostname + ':' + port;
+const scheme = demo ? 'http://' : 'https://';
+const origin = hostname => scheme + authority(hostname);
+const dashboardAuthorities = dashboardHosts.map(authority);
+const dashboardOrigins = new Set(dashboardHosts.map(origin));
+const primaryDashboardOrigin = origin(dashboardHosts[0]);
+function previewDomainFor(host) {
+  const index = dashboardAuthorities.indexOf(host);
+  return previewDomains[index] ?? previewDomains[0];
+}
+const projects = demo?.projects ?? JSON.parse(await readFile(new URL('./projects.json', import.meta.url), 'utf8'));
+for (const [id, project] of Object.entries(projects)) {
+  if (!/^[a-z0-9-]+$/.test(id) || !/^[\w.-]+\/[\w.-]+$/.test(project.repository)
+      || project.remote !== 'https://github.com/' + project.repository + '.git'
+      || !/^[\w-]+(?:\.[\w-]+)*$/.test(project.output)
+      || !project.name || !project.image || !project.command) {
+    throw new Error('Invalid project configuration for ' + id);
+  }
+}
+let token = (tokenValue || '').trim();
+if (!token && tokenFile) {
+  try {
+    token = (await readFile(tokenFile, 'utf8')).trim();
+  } catch (error) {
+    throw new Error('Could not read VIBECHECK_GITHUB_TOKEN_FILE at ' + tokenFile + ': ' + (error.code || error.message));
+  }
+}
+const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+if (token) {
+  gitEnv.GIT_CONFIG_COUNT = '1';
+  gitEnv.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraHeader';
+  gitEnv.GIT_CONFIG_VALUE_0 = 'Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64');
+}
+const git = (args, options) => run('git', args, { ...options, env: gitEnv });
+await mkdir(data, { recursive: true });
+const db = new DatabaseSync(join(data, 'sessions.sqlite'));
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, repository TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL,
+    author TEXT NOT NULL, created INTEGER NOT NULL, status TEXT NOT NULL,
+    expires INTEGER, error TEXT, pr_url TEXT, description TEXT, note TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id),
+    author TEXT NOT NULL, category TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
+  );
+`);
+const sessionById = db.prepare('SELECT * FROM sessions WHERE id = ?');
+const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const previewLifetime = 7 * 24 * 60 * 60 * 1000;
+const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
+const mime = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg', '.svg': 'image/svg+xml', '.webp': 'image/webp',
+  '.gif': 'image/gif', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav', '.mp4': 'video/mp4', '.webm': 'video/webm',
+};
+let active = 0;
+const branchRequests = new Map();
+
+function branches(project) {
+  if (demo) return demo.branches(project);
+  const existing = branchRequests.get(project.remote);
+  if (existing && Date.now() < existing.until) return existing.result;
+  const result = git(['ls-remote', '--heads', project.remote], { limit: 4 * 1024 * 1024 })
+    .then(stdout => stdout.trim().split('\n').flatMap(line => {
+      const match = /^([a-f0-9]{40})\trefs\/heads\/(.+)$/.exec(line.trimEnd());
+      return match ? [{ sha: match[1], name: match[2] }] : [];
+    }))
+    .catch(error => {
+      branchRequests.delete(project.remote);
+      logError('Could not list branches for ' + project.repository + ': ' + error.message);
+      throw new HttpError(502, token
+        ? 'Could not list branches from GitHub.'
+        : 'Could not list branches from GitHub. Configure VIBECHECK_GITHUB_TOKEN or VIBECHECK_GITHUB_TOKEN_FILE if the repository is private.');
+    });
+  branchRequests.set(project.remote, { result, until: Date.now() + 15_000 });
+  return result;
+}
+
+async function findPullRequest(project, branch) {
+  if (demo) return demo.pullRequest(project, branch);
+  const url = new URL('https://api.github.com/repos/' + project.repository + '/pulls');
+  url.searchParams.set('head', project.repository.split('/')[0] + ':' + branch);
+  url.searchParams.set('state', 'open');
+  url.searchParams.set('per_page', '1');
+  try {
+    const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'vibecheck' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(4000) });
+    if (!response.ok) return {};
+    const [pr] = await response.json();
+    return pr ? {
+      url: 'https://github.com/' + project.repository + '/pull/' + pr.number,
+      description: pr.body?.slice(0, 20_000) || '',
+    } : {};
+  } catch {
+    return {};
+  }
+}
+
+function describe(session) {
+  return 'session ' + session.id + ' (' + session.project + ' ' + session.branch
+    + ' @ ' + String(session.sha).slice(0, 8) + ')';
+}
+
+async function discardSessionArtifacts(id) {
+  if (!demo) await stopBuildContainer(id, data).catch(error => {
+    logError('Could not stop build container for session ' + id + ': ' + (error.message || error));
+  });
+  await rm(join(data, 'preview-' + id), { recursive: true, force: true });
+}
+
+function pump() {
+  while (active < 2) {
+    const session = db.prepare("SELECT * FROM sessions WHERE status = 'queued' ORDER BY created LIMIT 1").get();
+    if (!session) return;
+    const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
+    if (project?.repository !== session.repository) {
+      db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
+        .run('This repository is no longer configured for the session project.', session.id);
+      logError('Failed ' + describe(session) + ': repository is no longer configured.');
+      continue;
+    }
+    db.prepare("UPDATE sessions SET status = 'building', error = NULL WHERE id = ?").run(session.id);
+    active++;
+    const started = Date.now();
+    log('Building ' + describe(session) + '.');
+    (demo?.build ?? buildSession)({ session, project, data, git })
+      .then(async () => {
+        if (!sessionById.get(session.id)) {
+          await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+          return;
+        }
+        db.prepare("UPDATE sessions SET status = 'ready', expires = ? WHERE id = ?")
+          .run(Date.now() + previewLifetime, session.id);
+        log('Ready ' + describe(session) + ' in ' + ((Date.now() - started) / 1000).toFixed(1) + 's.');
+      })
+      .catch(error => {
+        if (!sessionById.get(session.id)) return;
+        const message = String(error?.message || error);
+        db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
+          .run(message, session.id);
+        logError('Failed ' + describe(session) + ':\n' + message);
+      })
+      .finally(() => {
+        active--;
+        pump();
+      });
+  }
+}
+
+async function expire() {
+  for (const session of db.prepare("SELECT * FROM sessions WHERE status = 'ready' AND expires <= ?").all(Date.now())) {
+    await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+    db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status = 'ready'").run(session.id);
+    log('Expired ' + describe(session) + '.');
+  }
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(response, status, value) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(value));
+}
+
+function checkOrigin(request, required = false) {
+  const requestOrigin = request.headers.origin;
+  if (requestOrigin === undefined) {
+    if (required) throw new HttpError(403, 'Request origin rejected.');
+    return;
+  }
+  if (!dashboardOrigins.has(requestOrigin)) {
+    throw new HttpError(403, 'Request origin rejected.');
+  }
+}
+
+async function readBody(request) {
+  checkOrigin(request, true);
+  if (request.headers['content-type'] !== 'application/json') {
+    throw new HttpError(403, 'Request content type rejected.');
+  }
+  let length = 0;
+  const chunks = [];
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    length += chunk.length;
+    if (length > 32_768) throw new HttpError(413, 'Request is too large.');
+    chunks.push(chunk);
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString());
+    if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error();
+    return value;
+  } catch {
+    throw new HttpError(400, 'Invalid JSON object.');
+  }
+}
+
+async function file(response, request, root, pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    throw new HttpError(400, 'Invalid path.');
+  }
+  if (/[\\\u0000]/.test(decoded) || decoded.split('/').some(part => part.startsWith('.'))) {
+    throw new HttpError(404, 'File not found.');
+  }
+  const target = resolve(root, '.' + decoded);
+  if (target !== resolve(root) && !target.startsWith(resolve(root) + sep)) throw new HttpError(404, 'File not found.');
+  let path = decoded.endsWith('/') ? join(target, 'index.html') : target;
+  let info = await stat(path).catch(() => null);
+  if (!info?.isFile() && !extname(path) && request.headers.accept?.includes('text/html')) {
+    path = join(root, 'index.html');
+    info = await stat(path).catch(() => null);
+  }
+  if (!info?.isFile()) throw new HttpError(404, 'File not found.');
+  response.writeHead(200, {
+    'Content-Type': mime[extname(path).toLowerCase()] || 'application/octet-stream',
+    'Content-Length': info.size,
+  });
+  if (request.method === 'HEAD') response.end();
+  else createReadStream(path).on('error', () => response.destroy()).pipe(response);
+}
+
+function publicSession(session, domain) {
+  return {
+    ...session,
+    localDemo: Boolean(demo),
+    preview: session.status === 'ready' && session.expires > Date.now()
+      ? scheme + authority(session.id + '.' + domain) + '/' : null,
+  };
+}
+
+async function deleteSession(session) {
+  db.prepare('DELETE FROM feedback WHERE session = ?').run(session.id);
+  db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
+  await discardSessionArtifacts(session.id);
+  log('Deleted ' + describe(session) + '.');
+}
+
+async function handle(request, response) {
+  const author = demo ? 'Local tester' : 'Anonymous';
+  const url = new URL(request.url, primaryDashboardOrigin);
+  const { pathname } = url;
+  const host = request.headers.host?.toLowerCase();
+  const method = request.method;
+  if (!dashboardAuthorities.includes(host)) {
+    const previewIndex = previewDomains.findIndex(domain => host === authority(domain));
+    if (previewIndex !== -1 && ['GET', 'HEAD'].includes(method)) {
+      const id = url.searchParams.get('session');
+      const path = sessionId.test(id) ? '/session/' + id : '/';
+      response.writeHead(303, { Location: origin(dashboardHosts[previewIndex] ?? dashboardHosts[0]) + path });
+      return response.end();
+    }
+    let id;
+    for (const domain of previewDomains) {
+      const suffix = '.' + authority(domain);
+      if (host?.endsWith(suffix)) {
+        id = host.slice(0, -suffix.length);
+        break;
+      }
+    }
+    if (typeof id !== 'string' || !sessionId.test(id) || !['GET', 'HEAD'].includes(method)) throw new HttpError(404, 'Preview not found.');
+    const session = sessionById.get(id);
+    if (session?.status !== 'ready' || session.expires <= Date.now()) throw new HttpError(404, 'Preview unavailable.');
+    response.setHeader('Content-Security-Policy', "frame-ancestors " + [...dashboardOrigins].join(' ')
+      + "; object-src 'none'; base-uri 'self'; form-action 'none'");
+    return file(response, request, join(data, 'preview-' + id), pathname);
+  }
+  const previewDomain = previewDomainFor(host);
+  response.setHeader('Content-Security-Policy', "default-src 'self'; frame-src "
+    + previewDomains.map(domain => scheme + '*.' + authority(domain)).join(' ')
+    + "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
+  if (method === 'GET' && pathname === '/api/projects') {
+    return json(response, 200, Object.entries(projects).map(([id, project]) => ({ id, name: project.name })));
+  }
+  if (method === 'GET' && pathname === '/api/sessions') {
+    return json(response, 200, db.prepare(`
+      SELECT id, project, branch, sha, status, created FROM sessions ORDER BY created DESC LIMIT 100
+    `).all());
+  }
+  const projectRoute = /^\/api\/projects\/([a-z0-9-]+)\/branches$/.exec(pathname);
+  if (method === 'GET' && projectRoute && Object.hasOwn(projects, projectRoute[1])) {
+    return json(response, 200, await branches(projects[projectRoute[1]]));
+  }
+  if (method === 'POST' && pathname === '/api/sessions') {
+    const input = await readBody(request);
+    if (typeof input.project !== 'string' || !Object.hasOwn(projects, input.project)) throw new HttpError(404, 'Unknown project.');
+    const project = projects[input.project];
+    branchRequests.delete(project.remote);
+    const branch = (await branches(project)).find(item => item.name === input.branch);
+    if (!branch) throw new HttpError(404, 'Branch no longer exists.');
+    const pr = await findPullRequest(project, branch.name);
+    const id = randomUUID();
+    db.prepare(`INSERT INTO sessions (id, project, repository, branch, sha, author, created, status, pr_url, description)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+      .run(id, input.project, project.repository, branch.name, branch.sha, author, Date.now(), pr.url ?? null, pr.description ?? null);
+    log('Queued ' + describe({ id, project: input.project, branch: branch.name, sha: branch.sha }) + '.');
+    pump();
+    return json(response, 201, { id });
+  }
+  const sessionRoute = /^\/api\/sessions\/([0-9a-f-]+)(?:\/(note|feedback|rebuild|delete))?$/.exec(pathname);
+  if (sessionRoute) {
+    const [, id, action] = sessionRoute;
+    const session = sessionById.get(id);
+    if (!session) throw new HttpError(404, 'Session not found.');
+    if (method === 'DELETE' && !action) {
+      checkOrigin(request);
+      await deleteSession(session);
+      return json(response, 200, { id, deleted: true });
+    }
+    if (method === 'GET' && !action) {
+      const feedback = db.prepare('SELECT * FROM feedback WHERE session = ? ORDER BY id').all(id);
+      return json(response, 200, { ...publicSession(session, previewDomainFor(host)), feedback });
+    }
+    if (method === 'POST' && action) {
+      if (action === 'delete') {
+        checkOrigin(request);
+        await deleteSession(session);
+        return json(response, 200, { id, deleted: true });
+      }
+      const input = await readBody(request);
+      if (action === 'note') {
+        if (typeof input.note !== 'string' || input.note.length > 4000) throw new HttpError(400, 'Enter up to 4,000 characters.');
+        db.prepare('UPDATE sessions SET note = ? WHERE id = ?').run(input.note.trim(), id);
+      } else if (action === 'feedback') {
+        if (!['Bug', 'Add', 'Remove'].includes(input.category) || typeof input.body !== 'string'
+          || !input.body.trim() || input.body.length > 4000) throw new HttpError(400, 'Choose a category and enter feedback.');
+        db.prepare('INSERT INTO feedback (session, author, category, body, created) VALUES (?, ?, ?, ?, ?)')
+          .run(id, author, input.category, input.body.trim(), Date.now());
+      } else {
+        if (!Object.hasOwn(projects, session.project) || projects[session.project].repository !== session.repository) {
+          throw new HttpError(409, 'This repository is no longer configured for the session project.');
+        }
+        if (!['expired', 'failed'].includes(session.status)) throw new HttpError(409, 'This session cannot be rebuilt right now.');
+        db.prepare("UPDATE sessions SET status = 'queued', error = NULL WHERE id = ?").run(id);
+        log('Requeued ' + describe(session) + '.');
+        pump();
+      }
+      return json(response, 200, { id });
+    }
+  }
+  if (['GET', 'HEAD'].includes(method)) {
+    if (pathname === '/' || /^\/session\/[0-9a-f-]+$/.test(pathname)) return file(response, request, publicRoot, '/index.html');
+    if (['/app.js', '/theme.js', '/style.css'].includes(pathname)) return file(response, request, publicRoot, pathname);
+  }
+  throw new HttpError(404, 'Not found.');
+}
+
+if (!demo) {
+  log('Starting VibeCheck service for ' + dashboardHosts.join(', ')
+    + ' (previews: ' + previewDomains.join(', ') + ').');
+  await clearBuilds(data);
+}
+const interrupted = db.prepare("SELECT id FROM sessions WHERE status = 'building'").all();
+for (const session of interrupted) {
+  await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+}
+db.exec("UPDATE sessions SET status = 'queued' WHERE status = 'building'");
+if (interrupted.length) log('Requeued ' + interrupted.length + ' interrupted build(s).');
+await expire();
+async function expirePeriodically() {
+  try {
+    await expire();
+  } catch (error) {
+    logError('Could not expire previews: ' + (error.message || error));
+  } finally {
+    setTimeout(expirePeriodically, 60_000).unref();
+  }
+}
+setTimeout(expirePeriodically, 60_000).unref();
+pump();
+createServer((request, response) => {
+  response.setHeader('Cache-Control', 'no-store');
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  handle(request, response).catch(error => {
+    if (response.headersSent) return response.destroy();
+    if (!(error instanceof HttpError)) {
+      logError('Request failed ' + request.method + ' ' + request.url + ': ' + (error.stack || error.message));
+    }
+    json(response, error.status || 500, { error: error.status ? error.message : 'Request failed.' });
+  });
+}).listen(demo ? Number(port) : 8080, demo ? '0.0.0.0' : undefined, () => {
+  if (demo) log('VibeCheck demo: ' + primaryDashboardOrigin);
+  else log('VibeCheck dashboard listening on :8080 for ' + dashboardHosts.join(', ') + '.');
+});

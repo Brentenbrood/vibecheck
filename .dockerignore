@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!docker-entrypoint.sh
+!server.mjs
+!builds.mjs
+!public/
+!public/**

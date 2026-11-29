@@ -1,0 +1,14 @@
+{
+  "name": "vibecheck",
+  "version": "1.0.0",
+  "description": "Pick a GitHub project and branch, build it, and run it live in the browser. Track sessions and collect feedback.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "demo": "node demo.mjs"
+  }
+}

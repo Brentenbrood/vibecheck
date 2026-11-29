@@ -1,0 +1,8 @@
+node_modules/
+.crt
+*.crt
+compose.override.yaml
+.demo-data/
+.env
+secrets/*
+!secrets/.gitkeep

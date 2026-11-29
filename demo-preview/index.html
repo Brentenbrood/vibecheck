@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stack Game Demo</title>
+  <link rel="stylesheet" href="/game.css">
+  <script type="module" src="/game.js"></script>
+</head>
+<body data-speed="DEMO_SPEED">
+  <main>
+    <p>Demo game</p>
+    <h1>DEMO_TITLE</h1>
+    <div class="score">Score <output id="score">0</output></div>
+    <canvas id="board" width="400" height="300" aria-label="Stacking game board"></canvas>
+    <p id="message">Line up the moving slice with the stack.</p>
+    <button id="drop">Drop slice</button>
+    <button id="reset">Restart</button>
+  </main>
+</body>
+</html>

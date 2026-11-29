@@ -1,0 +1,10 @@
+{
+  "tower-of-steaks": {
+    "name": "Tower of Steaks",
+    "repository": "Brentenbrood/towerofsteaks-web",
+    "remote": "https://github.com/Brentenbrood/towerofsteaks-web.git",
+    "image": "docker.io/library/node:24-bookworm",
+    "command": "npx --yes bun install --frozen-lockfile && npm run build",
+    "output": "dist"
+  }
+}

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>VibeCheck</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="shell">
+    <aside id="sidebar" aria-label="Controls and session details">
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">V</span>
+          <h1>VibeCheck</h1>
+        </div>
+        <div class="header-actions">
+          <button id="theme-toggle" type="button" class="chip" aria-pressed="false" title="Toggle dark mode">Dark</button>
+          <button id="sidebar-collapse" type="button" class="icon-button" title="Hide sidebar (Ctrl+B)" aria-label="Hide sidebar">&laquo;</button>
+        </div>
+      </header>
+
+      <div class="sidebar-scroll">
+        <section class="build-panel" aria-label="Build a preview">
+          <label class="field">Session history
+            <select id="history"><option value="">Select a session</option></select>
+          </label>
+          <form id="build" class="build-form">
+            <label class="field">Project<select id="project" required></select></label>
+            <label class="field">Branch<select id="branch" required></select></label>
+            <button id="build-button" type="submit" class="btn btn-primary">Build preview</button>
+          </form>
+          <p id="notice" role="status"></p>
+        </section>
+
+        <article id="session" hidden>
+          <section class="session-head">
+            <div class="session-title">
+              <h2 id="revision"></h2>
+              <div class="session-meta">
+                <span id="status-badge" class="status-badge"></span>
+                <button id="copy-sha" type="button" class="sha-pill" title="Copy commit SHA"></button>
+                <span id="created" class="timestamp"></span>
+              </div>
+              <p id="metadata" class="metadata"></p>
+            </div>
+            <div class="session-actions">
+              <button id="share" type="button" class="btn">Copy link</button>
+              <button id="handoff" type="button" class="btn">Copy for agent</button>
+              <button id="delete-session" type="button" class="btn btn-danger">Delete</button>
+            </div>
+          </section>
+
+          <details class="sidebar-section" open>
+            <summary>What to test</summary>
+            <div class="section-body">
+              <a id="pr" target="_blank" rel="noopener" hidden>Open pull request</a>
+              <div id="description"></div>
+              <form id="testing-note" class="stack-form">
+                <label class="field">Session note<textarea id="note" rows="3" maxlength="4000"></textarea></label>
+                <button type="submit" class="btn">Save note</button>
+              </form>
+            </div>
+          </details>
+
+          <details class="sidebar-section" open>
+            <summary>Feedback <span id="feedback-count" class="count-badge">0</span></summary>
+            <div class="section-body">
+              <form id="feedback-form" class="stack-form">
+                <label class="field">Category
+                  <select id="category"><option>Bug</option><option>Add</option><option>Remove</option></select>
+                </label>
+                <label class="field">What did you notice?<textarea id="feedback" rows="3" maxlength="4000" required></textarea></label>
+                <button type="submit" class="btn">Add feedback</button>
+              </form>
+              <div id="feedback-list"></div>
+            </div>
+          </details>
+        </article>
+
+        <p id="sidebar-empty" class="sidebar-empty">Build or select a session to see its notes and feedback here.</p>
+      </div>
+    </aside>
+
+    <div id="resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
+
+    <main id="workspace">
+      <header class="preview-toolbar">
+        <button id="sidebar-expand" type="button" class="icon-button" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar">&raquo;</button>
+        <div class="toolbar-session">
+          <strong id="toolbar-title">No session selected</strong>
+          <span id="toolbar-sub" class="toolbar-sub"></span>
+        </div>
+        <div class="viewport-group" role="group" aria-label="Preview size">
+          <button type="button" data-viewport="full" class="chip is-active">Full</button>
+          <button type="button" data-viewport="tablet" class="chip">Tablet</button>
+          <button type="button" data-viewport="mobile" class="chip">Mobile</button>
+        </div>
+        <div class="toolbar-actions">
+          <button id="reload-preview" type="button" class="btn" hidden>Reload</button>
+          <a id="open" target="_blank" rel="noopener" class="btn" hidden>New tab</a>
+          <button id="fullscreen" type="button" class="btn" hidden>Fullscreen</button>
+          <button id="download-error" type="button" class="btn" hidden>Download log</button>
+          <button id="retry" type="button" class="btn" hidden>Rebuild</button>
+        </div>
+      </header>
+
+      <div id="viewport-stage" data-viewport="full">
+        <div id="viewport">
+          <div id="empty-state" class="stage-message">
+            <h2>Select a project and branch</h2>
+            <p>Build a preview to run the application right here.</p>
+          </div>
+          <p id="preview-state" role="status" hidden></p>
+        </div>
+        <pre id="error" hidden></pre>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
