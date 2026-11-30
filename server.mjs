@@ -38,6 +38,7 @@ const scheme = demo ? 'http://' : 'https://';
 const origin = hostname => scheme + authority(hostname);
 const dashboardAuthorities = dashboardHosts.map(authority);
 const dashboardOrigins = new Set(dashboardHosts.map(origin));
+const previewAuthorities = previewDomains.map(authority);
 const primaryDashboardOrigin = origin(dashboardHosts[0]);
 function previewDomainFor(host) {
   const index = dashboardAuthorities.indexOf(host);
@@ -242,7 +243,7 @@ async function readBody(request) {
   }
 }
 
-async function file(response, request, root, pathname) {
+async function file(response, request, root, pathname, transformHtml) {
   let decoded;
   try {
     decoded = decodeURIComponent(pathname);
@@ -261,12 +262,47 @@ async function file(response, request, root, pathname) {
     info = await stat(path).catch(() => null);
   }
   if (!info?.isFile()) throw new HttpError(404, 'File not found.');
-  response.writeHead(200, {
-    'Content-Type': mime[extname(path).toLowerCase()] || 'application/octet-stream',
-    'Content-Length': info.size,
-  });
+  const type = mime[extname(path).toLowerCase()] || 'application/octet-stream';
+  if (transformHtml && type.startsWith('text/html')) {
+    const body = transformHtml(await readFile(path, 'utf8'));
+    response.writeHead(200, { 'Content-Type': type, 'Content-Length': Buffer.byteLength(body) });
+    return response.end(request.method === 'HEAD' ? undefined : body);
+  }
+  response.writeHead(200, { 'Content-Type': type, 'Content-Length': info.size });
   if (request.method === 'HEAD') response.end();
   else createReadStream(path).on('error', () => response.destroy()).pipe(response);
+}
+
+function prefixPreviewHtml(html, prefix) {
+  const base = '<base href="' + prefix + '/">';
+  const prefixed = html.replace(/(\s(?:href|src|poster|action)=)(["'])\/(?!\/)/gi,
+    (_, attribute, quote) => attribute + quote + prefix + '/');
+  if (/<base[\s>]/i.test(prefixed)) return prefixed;
+  return /<head(?:\s[^>]*)?>/i.test(prefixed)
+    ? prefixed.replace(/<head(?:\s[^>]*)?>/i, head => head + base)
+    : base + prefixed;
+}
+
+function previewRequest(url, request) {
+  const segments = url.pathname.split('/');
+  if (sessionId.test(segments[1])) {
+    return { id: segments[1], path: '/' + segments.slice(2).join('/') };
+  }
+  const sources = [url.searchParams.get('session'), request.headers.referer];
+  for (const source of sources) {
+    if (!source) continue;
+    let candidate;
+    try {
+      candidate = new URL(source, primaryDashboardOrigin);
+    } catch {
+      continue;
+    }
+    const match = /^\/([^/]+)(?:\/|$)/.exec(candidate.pathname);
+    if (match && sessionId.test(match[1])) return { id: match[1], path: url.pathname };
+    const query = candidate.searchParams.get('session');
+    if (query && sessionId.test(query)) return { id: query, path: url.pathname };
+  }
+  return null;
 }
 
 function publicSession(session, domain) {
@@ -274,7 +310,7 @@ function publicSession(session, domain) {
     ...session,
     localDemo: Boolean(demo),
     preview: session.status === 'ready' && session.expires > Date.now()
-      ? scheme + authority(session.id + '.' + domain) + '/' : null,
+      ? scheme + authority(domain) + '/' + session.id + '/' : null,
   };
 }
 
@@ -292,31 +328,32 @@ async function handle(request, response) {
   const host = request.headers.host?.toLowerCase();
   const method = request.method;
   if (!dashboardAuthorities.includes(host)) {
-    const previewIndex = previewDomains.findIndex(domain => host === authority(domain));
-    if (previewIndex !== -1 && ['GET', 'HEAD'].includes(method)) {
-      const id = url.searchParams.get('session');
-      const path = sessionId.test(id) ? '/session/' + id : '/';
-      response.writeHead(303, { Location: origin(dashboardHosts[previewIndex] ?? dashboardHosts[0]) + path });
+    if (!previewAuthorities.includes(host)) throw new HttpError(404, 'Not found.');
+    if (!['GET', 'HEAD'].includes(method)) throw new HttpError(404, 'Preview not found.');
+    const resolved = previewRequest(url, request);
+    if (!resolved) {
+      if (pathname === '/') {
+        response.writeHead(303, { Location: primaryDashboardOrigin + '/' });
+        return response.end();
+      }
+      throw new HttpError(404, 'Preview not found.');
+    }
+    if (pathname === '/' + resolved.id) {
+      response.writeHead(308, { Location: '/' + resolved.id + '/' + url.search });
       return response.end();
     }
-    let id;
-    for (const domain of previewDomains) {
-      const suffix = '.' + authority(domain);
-      if (host?.endsWith(suffix)) {
-        id = host.slice(0, -suffix.length);
-        break;
-      }
-    }
-    if (typeof id !== 'string' || !sessionId.test(id) || !['GET', 'HEAD'].includes(method)) throw new HttpError(404, 'Preview not found.');
-    const session = sessionById.get(id);
+    const session = sessionById.get(resolved.id);
     if (session?.status !== 'ready' || session.expires <= Date.now()) throw new HttpError(404, 'Preview unavailable.');
     response.setHeader('Content-Security-Policy', "frame-ancestors " + [...dashboardOrigins].join(' ')
       + "; object-src 'none'; base-uri 'self'; form-action 'none'");
-    return file(response, request, join(data, 'preview-' + id), pathname);
+    response.setHeader('Referrer-Policy', 'same-origin');
+    const prefix = '/' + resolved.id;
+    return file(response, request, join(data, 'preview-' + resolved.id), resolved.path,
+      html => prefixPreviewHtml(html, prefix));
   }
   const previewDomain = previewDomainFor(host);
   response.setHeader('Content-Security-Policy', "default-src 'self'; frame-src "
-    + previewDomains.map(domain => scheme + '*.' + authority(domain)).join(' ')
+    + previewDomains.map(domain => scheme + authority(domain)).join(' ')
     + "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
   if (method === 'GET' && pathname === '/api/projects') {
     return json(response, 200, Object.entries(projects).map(([id, project]) => ({ id, name: project.name })));

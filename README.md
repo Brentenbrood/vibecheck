@@ -9,7 +9,8 @@ feedback remain in SQLite until you delete them.
 
 ## Features
 
-- **Live previews** of any allowlisted repository/branch, pinned to a commit.
+- **Live previews** of any allowlisted repository/branch, pinned to a commit and
+  served at `https://<preview-domain>/<session-id>/`.
 - **Session history** with status badges, relative timestamps, and click-to-copy
   commit SHAs.
 - **Delete sessions** and their preview files from the dashboard.
