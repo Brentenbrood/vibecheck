@@ -3,5 +3,7 @@
 !docker-entrypoint.sh
 !server.mjs
 !builds.mjs
+!sidecars.mjs
+!sidecar-relay.mjs
 !public/
 !public/**

@@ -63,11 +63,16 @@ export function run(command, args, { cwd, env = process.env, timeout = 30_000, l
 }
 
 export async function stopBuildContainer(sessionId, data) {
-  for (const name of ['vibecheck-' + sessionId, 'support-' + sessionId]) {
+  for (const name of [
+    'vibecheck-' + sessionId,
+    'support-' + sessionId,
+    'vibecheck-server-' + sessionId,
+    'vibecheck-relay-' + sessionId,
+  ]) {
     await run('docker', ['rm', '-f', name]).catch(() => {});
   }
   if (data) {
-    for (const prefix of ['work-', 'staging-']) {
+    for (const prefix of ['work-', 'staging-', 'server-']) {
       await rm(join(data, prefix + sessionId), { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -116,13 +121,16 @@ async function publish(source, staging, release) {
 
 export async function buildSession({ session, project, data, git }) {
   const workspace = join(data, 'work-' + session.id);
+  const serverWorkspace = join(data, 'server-' + session.id);
   const staging = join(data, 'staging-' + session.id);
   const release = join(data, 'preview-' + session.id);
   const container = 'vibecheck-' + session.id;
   let created = false;
+  let keepWorkspace = false;
 
   try {
     await rm(release, { recursive: true, force: true });
+    await rm(serverWorkspace, { recursive: true, force: true });
     await mkdir(workspace);
     log('Fetching ' + project.repository + ' @ ' + session.sha.slice(0, 8) + ' for session ' + session.id + '.');
     try {
@@ -175,9 +183,15 @@ export async function buildSession({ session, project, data, git }) {
     created = false;
     log('Publishing preview for session ' + session.id + '.');
     await publish(join(workspace, project.output), staging, release);
+    if (project.server) {
+      await rm(join(workspace, project.output), { recursive: true, force: true });
+      await rename(workspace, serverWorkspace);
+      keepWorkspace = true;
+      log('Keeping server workspace for session ' + session.id + '.');
+    }
   } finally {
     if (created) await run('docker', ['rm', '-f', container]);
     await rm(staging, { recursive: true, force: true });
-    await rm(workspace, { recursive: true, force: true });
+    if (!keepWorkspace) await rm(workspace, { recursive: true, force: true });
   }
 }

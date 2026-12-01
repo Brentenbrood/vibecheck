@@ -11,6 +11,8 @@ feedback remain in SQLite until you delete them.
 
 - **Live previews** of any allowlisted repository/branch, pinned to a commit and
   served at `https://<preview-domain>/<session-id>/`.
+- **Server sidecars** for projects that need a live API or runtime behind their
+  static preview (for example, CopilotKit).
 - **Session history** with status badges, relative timestamps, and click-to-copy
   commit SHAs.
 - **Delete sessions** and their preview files from the dashboard.
@@ -57,7 +59,8 @@ names:
 | `VIBECHECK_DATA_DIR` | Persistent data directory (SQLite + previews) |
 | `VIBECHECK_GITHUB_TOKEN` | GitHub token (Contents: Read, Pull requests: Read) |
 | `VIBECHECK_GITHUB_TOKEN_FILE` | Path to a file containing the GitHub token |
-| `VIBECHECK_HOST_DATA_DIR` | Host path of the data dir for build bind mounts |
+| `VIBECHECK_HOST_DATA_DIR` | Host path of the data dir for build and sidecar bind mounts |
+| `VIBECHECK_SIDECAR_RELAY_IMAGE` | Image for the trusted Unix-socket relay (default `docker.io/library/node:24-alpine`) |
 | `VIBECHECK_UID` / `VIBECHECK_GID` | Ownership applied to the data dir on startup |
 
 Allowlisted repositories live in `projects.json`:
@@ -75,11 +78,78 @@ Allowlisted repositories live in `projects.json`:
 }
 ```
 
+## Server sidecars
+
+Projects can optionally run a long-lived HTTP server alongside the static
+preview. VibeCheck proxies configured path prefixes from the preview domain to
+that server, so API calls such as CopilotKit's `/api/copilotkit` stay
+same-origin and work inside the preview iframe.
+
+```json
+{
+  "copilotkit-demo": {
+    "name": "CopilotKit Demo",
+    "repository": "RHeckers/copilotkit-demo",
+    "remote": "https://github.com/RHeckers/copilotkit-demo.git",
+    "image": "docker.io/library/node:24-bookworm",
+    "command": "cd app && npm ci --no-audit --no-fund && npm run build && rm -rf ../preview && mkdir -p ../preview && cp -R dist/ck-app/browser/. ../preview/ && cd ../runtime && npm ci --no-audit --no-fund && rm -rf ../app/node_modules ../app/dist ../app/.angular",
+    "output": "preview",
+    "server": {
+      "workdir": "runtime",
+      "command": "node server.mjs",
+      "port": 4000,
+      "paths": ["/api/copilotkit"],
+      "readyPath": "/api/copilotkit/info",
+      "env": ["ANTHROPIC_API_KEY", "COPILOTKIT_TELEMETRY_DISABLED"],
+      "memory": "1g",
+      "cpus": "1"
+    }
+  }
+}
+```
+
+`command` installs runtime dependencies during the build; `server.command`
+starts the server from `/work/<workdir>`. The build workspace is retained as
+`server-<session>` so the sidecar can start later. Sidecars start lazily on the
+first matching request and stop after 30 minutes idle; the next request starts
+them again.
+
+`server` fields:
+
+| Field | Purpose |
+| --- | --- |
+| `command` | Shell command that starts the server (required) |
+| `port` | Internal HTTP port (required, 1–65535) |
+| `paths` | Path prefixes to proxy, e.g. `["/api"]` (required) |
+| `workdir` | Working directory under `/work` |
+| `readyPath` | Path polled before proxying (default `/`) |
+| `image` | Override the project image |
+| `env` | Environment variable names copied from the VibeCheck container |
+| `readOnly` | Mount the workspace read-only (default `true`) |
+| `network` | `bridge` (default) or `none` |
+| `memory` / `cpus` / `pids` | Container limits |
+| `startTimeout` / `idleTimeout` | Milliseconds; idle `0` disables idle stop |
+| `tmpfsSize` | Size of the sidecar `/tmp` tmpfs |
+| `host` | Upstream address for the relay (default `127.0.0.1`) |
+
+Sidecars are untrusted project code and run with dropped capabilities,
+`no-new-privileges`, a read-only root filesystem, resource limits, only their
+workspace mounted, and only the environment variables listed in `server.env`.
+The GitHub token is never passed. The proxy process reaches the sidecar through
+a small trusted relay container that shares the sidecar's network namespace and
+listens on a Unix socket under the data directory; no host ports are opened.
+
+View server logs with `docker logs vibecheck-server-<session-id>` and VibeCheck
+logs for start/stop/readiness failures. Sessions built before sidecar support
+need a new build because their workspace was not retained.
+
 ## Layout
 
 ```
 server.mjs         HTTP server, API, sessions, SQLite
 builds.mjs         Git fetch + container build + static publish
+sidecars.mjs       Sidecar lifecycle + HTTP/upgrade proxy
+sidecar-relay.mjs  Trusted Unix-socket-to-TCP relay for sidecars
 public/            Dashboard (index.html, style.css, app.js)
 demo.mjs           Demo launcher
 demo-fixtures.mjs  Demo projects/branches/builds

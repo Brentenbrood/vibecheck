@@ -6,6 +6,10 @@ import { extname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { buildSession, clearBuilds, log, logError, run, stopBuildContainer } from './builds.mjs';
+import {
+  clearSidecars, matchesSidecarPath, prepareSidecars, proxyToSidecar, proxyUpgrade,
+  stopIdleSidecars, stopSidecar,
+} from './sidecars.mjs';
 
 const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
 
@@ -16,6 +20,7 @@ const previewValue = env('PREVIEW_DOMAIN');
 const previewsValue = env('PREVIEW_DOMAINS');
 const port = env('PUBLIC_PORT') ?? '8443';
 const data = env('DATA_DIR');
+const hostData = process.env.VIBECHECK_HOST_DATA_DIR || process.env.SUPPORT_HOST_DATA_DIR || data;
 const tokenValue = env('GITHUB_TOKEN');
 const tokenFile = env('GITHUB_TOKEN_FILE');
 const domainPattern = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/;
@@ -52,6 +57,43 @@ for (const [id, project] of Object.entries(projects)) {
       || !project.name || !project.image || !project.command) {
     throw new Error('Invalid project configuration for ' + id);
   }
+  if (project.server !== undefined) validateServer(id, project.server);
+}
+
+function validateServer(id, server) {
+  const validSize = value => typeof value === 'string'
+    && /^\d+(?:\.\d+)?(?:[kmg])?$/i.test(value) && Number.parseFloat(value) > 0;
+  const validCpus = value => {
+    const number = Number(value);
+    return (typeof value === 'number' || typeof value === 'string') && Number.isFinite(number) && number > 0;
+  };
+  const invalid = !server || typeof server !== 'object' || Array.isArray(server)
+    || typeof server.command !== 'string' || !server.command.trim()
+    || !Number.isInteger(server.port) || server.port < 1 || server.port > 65535
+    || !Array.isArray(server.paths) || !server.paths.length
+    || server.paths.some(path => typeof path !== 'string' || !path.startsWith('/')
+      || path.includes('?') || path.includes('#'))
+    || (server.readyPath !== undefined
+      && (typeof server.readyPath !== 'string' || !server.readyPath.startsWith('/')))
+    || (server.workdir !== undefined
+      && (typeof server.workdir !== 'string' || !/^[\w.-]+(?:\/[\w.-]+)*$/.test(server.workdir)
+        || server.workdir.split('/').includes('..')))
+    || (server.image !== undefined && (typeof server.image !== 'string' || !server.image.trim()))
+    || (server.env !== undefined && (!Array.isArray(server.env)
+      || server.env.some(name => typeof name !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(name))))
+    || (server.readOnly !== undefined && typeof server.readOnly !== 'boolean')
+    || (server.network !== undefined && !['bridge', 'none'].includes(server.network))
+    || (server.memory !== undefined && !validSize(server.memory))
+    || (server.cpus !== undefined && !validCpus(server.cpus))
+    || (server.pids !== undefined && (!Number.isInteger(server.pids) || server.pids < 1))
+    || (server.startTimeout !== undefined
+      && (!Number.isInteger(server.startTimeout) || server.startTimeout < 1000))
+    || (server.idleTimeout !== undefined
+      && (!Number.isInteger(server.idleTimeout) || server.idleTimeout < 0))
+    || (server.tmpfsSize !== undefined && !validSize(server.tmpfsSize))
+    || (server.host !== undefined
+      && (typeof server.host !== 'string' || !/^[a-zA-Z0-9.:-]+$/.test(server.host)));
+  if (invalid) throw new Error('Invalid server configuration for ' + id);
 }
 let token = (tokenValue || '').trim();
 if (!token && tokenFile) {
@@ -146,9 +188,14 @@ function describe(session) {
 }
 
 async function discardSessionArtifacts(id) {
-  if (!demo) await stopBuildContainer(id, data).catch(error => {
-    logError('Could not stop build container for session ' + id + ': ' + (error.message || error));
-  });
+  if (!demo) {
+    await stopSidecar(id, data, { keepWorkspace: false }).catch(error => {
+      logError('Could not stop server sidecar for session ' + id + ': ' + (error.message || error));
+    });
+    await stopBuildContainer(id, data).catch(error => {
+      logError('Could not stop build container for session ' + id + ': ' + (error.message || error));
+    });
+  }
   await rm(join(data, 'preview-' + id), { recursive: true, force: true });
 }
 
@@ -171,6 +218,7 @@ function pump() {
       .then(async () => {
         if (!sessionById.get(session.id)) {
           await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+          await rm(join(data, 'server-' + session.id), { recursive: true, force: true });
           return;
         }
         db.prepare("UPDATE sessions SET status = 'ready', expires = ? WHERE id = ?")
@@ -193,6 +241,9 @@ function pump() {
 
 async function expire() {
   for (const session of db.prepare("SELECT * FROM sessions WHERE status = 'ready' AND expires <= ?").all(Date.now())) {
+    if (!demo) await stopSidecar(session.id, data, { keepWorkspace: false }).catch(error => {
+      logError('Could not stop server sidecar for expired session ' + session.id + ': ' + (error.message || error));
+    });
     await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
     db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status = 'ready'").run(session.id);
     log('Expired ' + describe(session) + '.');
@@ -329,7 +380,6 @@ async function handle(request, response) {
   const method = request.method;
   if (!dashboardAuthorities.includes(host)) {
     if (!previewAuthorities.includes(host)) throw new HttpError(404, 'Not found.');
-    if (!['GET', 'HEAD'].includes(method)) throw new HttpError(404, 'Preview not found.');
     const resolved = previewRequest(url, request);
     if (!resolved) {
       if (pathname === '/') {
@@ -347,6 +397,15 @@ async function handle(request, response) {
     response.setHeader('Content-Security-Policy', "frame-ancestors " + [...dashboardOrigins].join(' ')
       + "; object-src 'none'; base-uri 'self'; form-action 'none'");
     response.setHeader('Referrer-Policy', 'same-origin');
+    const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
+    if (project?.server && project.repository === session.repository
+      && matchesSidecarPath(project.server, resolved.path)) {
+      return proxyToSidecar({
+        request, response, session, project, data, hostData,
+        path: resolved.path + url.search, proto: scheme.slice(0, -3),
+      });
+    }
+    if (!['GET', 'HEAD'].includes(method)) throw new HttpError(404, 'Preview not found.');
     const prefix = '/' + resolved.id;
     return file(response, request, join(data, 'preview-' + resolved.id), resolved.path,
       html => prefixPreviewHtml(html, prefix));
@@ -417,6 +476,9 @@ async function handle(request, response) {
           throw new HttpError(409, 'This repository is no longer configured for the session project.');
         }
         if (!['expired', 'failed'].includes(session.status)) throw new HttpError(409, 'This session cannot be rebuilt right now.');
+        if (!demo) await stopSidecar(id, data, { keepWorkspace: false }).catch(error => {
+          logError('Could not stop server sidecar before rebuilding session ' + id + ': ' + (error.message || error));
+        });
         db.prepare("UPDATE sessions SET status = 'queued', error = NULL WHERE id = ?").run(id);
         log('Requeued ' + describe(session) + '.');
         pump();
@@ -434,7 +496,16 @@ async function handle(request, response) {
 if (!demo) {
   log('Starting VibeCheck service for ' + dashboardHosts.join(', ')
     + ' (previews: ' + previewDomains.join(', ') + ').');
+  await prepareSidecars(data);
   await clearBuilds(data);
+  const validServerSessions = new Set(
+    db.prepare("SELECT id, project, repository FROM sessions WHERE status = 'ready'").all()
+      .filter(session => Object.hasOwn(projects, session.project))
+      .filter(session => projects[session.project].server
+        && projects[session.project].repository === session.repository)
+      .map(session => session.id),
+  );
+  await clearSidecars(data, validServerSessions);
 }
 const interrupted = db.prepare("SELECT id FROM sessions WHERE status = 'building'").all();
 for (const session of interrupted) {
@@ -448,13 +519,38 @@ async function expirePeriodically() {
     await expire();
   } catch (error) {
     logError('Could not expire previews: ' + (error.message || error));
+  }
+  try {
+    await stopIdleSidecars(data);
+  } catch (error) {
+    logError('Could not stop idle server sidecars: ' + (error.message || error));
   } finally {
     setTimeout(expirePeriodically, 60_000).unref();
   }
 }
 setTimeout(expirePeriodically, 60_000).unref();
 pump();
-createServer((request, response) => {
+
+async function handleUpgrade(request, socket, head) {
+  const host = request.headers.host?.toLowerCase();
+  if (!previewAuthorities.includes(host) || request.method !== 'GET') return socket.destroy();
+  const url = new URL(request.url || '/', primaryDashboardOrigin);
+  const resolved = previewRequest(url, request);
+  if (!resolved) return socket.destroy();
+  const session = sessionById.get(resolved.id);
+  if (session?.status !== 'ready' || session.expires <= Date.now()) return socket.destroy();
+  const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
+  if (!project?.server || project.repository !== session.repository
+    || !matchesSidecarPath(project.server, resolved.path)) {
+    return socket.destroy();
+  }
+  await proxyUpgrade({
+    request, socket, head, session, project, data, hostData,
+    path: resolved.path + url.search, proto: scheme.slice(0, -3),
+  });
+}
+
+const server = createServer((request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   response.setHeader('Referrer-Policy', 'no-referrer');
@@ -465,7 +561,14 @@ createServer((request, response) => {
     }
     json(response, error.status || 500, { error: error.status ? error.message : 'Request failed.' });
   });
-}).listen(demo ? Number(port) : 8080, demo ? '0.0.0.0' : undefined, () => {
+});
+server.on('upgrade', (request, socket, head) => {
+  handleUpgrade(request, socket, head).catch(error => {
+    logError('Upgrade failed ' + request.method + ' ' + request.url + ': ' + (error.message || error));
+    socket.destroy();
+  });
+});
+server.listen(demo ? Number(port) : 8080, demo ? '0.0.0.0' : undefined, () => {
   if (demo) log('VibeCheck demo: ' + primaryDashboardOrigin);
   else log('VibeCheck dashboard listening on :8080 for ' + dashboardHosts.join(', ') + '.');
 });

@@ -6,5 +6,28 @@
     "image": "docker.io/library/node:24-bookworm",
     "command": "npx --yes bun install --frozen-lockfile && npm run build",
     "output": "dist"
+  },
+  "copilotkit-demo": {
+    "name": "CopilotKit Demo",
+    "repository": "RHeckers/copilotkit-demo",
+    "remote": "https://github.com/RHeckers/copilotkit-demo.git",
+    "image": "docker.io/library/node:24-bookworm",
+    "command": "cd app && npm ci --no-audit --no-fund && npm run build && rm -rf ../preview && mkdir -p ../preview && cp -R dist/ck-app/browser/. ../preview/ && cd ../runtime && npm ci --no-audit --no-fund && rm -rf ../app/node_modules ../app/dist ../app/.angular",
+    "output": "preview",
+    "server": {
+      "workdir": "runtime",
+      "command": "node server.mjs",
+      "port": 4000,
+      "paths": [
+        "/api/copilotkit"
+      ],
+      "readyPath": "/api/copilotkit/info",
+      "env": [
+        "ANTHROPIC_API_KEY",
+        "COPILOTKIT_TELEMETRY_DISABLED"
+      ],
+      "memory": "1g",
+      "cpus": "1"
+    }
   }
 }

@@ -8,7 +8,7 @@ WORKDIR /app
 RUN mkdir -p /app/data && chown -R 1000:1000 /app/data
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
-COPY server.mjs builds.mjs ./
+COPY server.mjs builds.mjs sidecars.mjs sidecar-relay.mjs ./
 COPY public ./public
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "server.mjs"]
