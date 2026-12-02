@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -48,8 +48,15 @@ export function matchesSidecarPath(server, pathname) {
 export async function prepareSidecars(data) {
   const directory = join(data, 'sidecars');
   await mkdir(directory, { recursive: true });
+  // The relay runs in a separate container and may see a different UID mapping
+  // than VibeCheck. Keep this socket-only directory writable by the relay and
+  // readable by VibeCheck; the socket itself is chmod 0666 by the relay.
+  await chmod(directory, 0o777).catch(error => {
+    logError('Could not set sidecar socket directory permissions: ' + (error.message || error));
+  });
   const source = await readFile(new URL('./sidecar-relay.mjs', import.meta.url));
   await writeFile(join(directory, RELAY_SCRIPT), source, { mode: 0o644 });
+  await chmod(join(directory, RELAY_SCRIPT), 0o644).catch(() => {});
 }
 
 async function containerRunning(name) {
@@ -163,7 +170,7 @@ async function startSidecar({ session, project, data, hostData }) {
       '--network', 'container:' + containerName(id),
       '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=64m,mode=1777',
       '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      '--user', '0:0',
+      '--user', process.getuid() + ':' + process.getgid(),
       '--mount', 'type=bind,source=' + hostSockets + ',target=/sockets',
       '--log-driver', 'json-file', '--log-opt', 'max-size=1m', '--log-opt', 'max-file=1',
       '--entrypoint', 'node',
