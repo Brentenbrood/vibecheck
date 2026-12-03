@@ -29,7 +29,16 @@
             <select id="history"><option value="">Select a session</option></select>
           </label>
           <form id="build" class="build-form">
-            <label class="field">Project<select id="project" required></select></label>
+            <div class="field">
+              <div class="field-head">
+                <label for="project">Project</label>
+                <div class="field-actions">
+                  <button id="project-add" type="button" class="chip">Add</button>
+                  <button id="project-edit" type="button" class="chip" disabled>Edit</button>
+                </div>
+              </div>
+              <select id="project" required></select>
+            </div>
             <label class="field">Branch<select id="branch" required></select></label>
             <button id="build-button" type="submit" class="btn btn-primary">Build preview</button>
           </form>
@@ -120,5 +129,163 @@
       </div>
     </main>
   </div>
+
+  <dialog id="project-dialog" class="modal" aria-labelledby="project-dialog-title">
+    <form id="project-form" class="modal-form">
+      <header class="modal-header">
+        <div>
+          <h2 id="project-dialog-title">Add project</h2>
+          <p id="project-dialog-subtitle" class="modal-subtitle"></p>
+        </div>
+        <button id="project-close" type="button" class="icon-button" title="Close" aria-label="Close">&times;</button>
+      </header>
+
+      <div class="modal-body">
+        <p id="project-error" class="form-error" role="alert" hidden></p>
+
+        <section class="modal-section">
+          <div class="field">
+            <label for="project-repository">GitHub repository</label>
+            <div class="repo-input-row">
+              <input id="project-repository" type="text" autocomplete="off" spellcheck="false"
+                placeholder="owner/repo or https://github.com/owner/repo" required>
+              <button id="project-template" type="button" class="btn">Load template</button>
+            </div>
+            <p class="field-hint">Public repositories work without a token. Private repositories require
+              a GitHub token with access. Changing a repository affects future builds; existing sessions
+              stay pinned to their commits.</p>
+            <div id="repository-results" class="repo-results" hidden></div>
+            <div id="repository-meta" class="repo-meta" hidden></div>
+          </div>
+        </section>
+
+        <section id="project-config" class="modal-section">
+          <div class="field">
+            <label for="project-name">Project name</label>
+            <input id="project-name" type="text" maxlength="120" required>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="project-image">Container image</label>
+              <input id="project-image" type="text" maxlength="300" required>
+            </div>
+            <div class="field">
+              <label for="project-output">Output directory</label>
+              <input id="project-output" type="text" maxlength="120" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="project-command">Build command</label>
+            <textarea id="project-command" rows="4" maxlength="20000" required></textarea>
+          </div>
+          <p id="project-template-note" class="field-hint" hidden></p>
+        </section>
+
+        <section class="modal-section">
+          <details id="project-server-details" class="sidebar-section">
+            <summary>Server sidecar <span class="field-hint">Optional</span></summary>
+            <div class="section-body">
+              <label class="checkbox-field">
+                <input id="project-server-enabled" type="checkbox">
+                Run a server alongside the preview
+              </label>
+              <div id="project-server-fields" class="server-fields" hidden>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="server-workdir">Working directory</label>
+                    <input id="server-workdir" type="text" placeholder="runtime">
+                  </div>
+                  <div class="field">
+                    <label for="server-command">Start command</label>
+                    <input id="server-command" type="text" placeholder="node server.mjs">
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="server-port">Port</label>
+                    <input id="server-port" type="number" min="1" max="65535" placeholder="4000">
+                  </div>
+                  <div class="field">
+                    <label for="server-paths">Proxy paths</label>
+                    <input id="server-paths" type="text" placeholder="/api/copilotkit">
+                  </div>
+                  <div class="field">
+                    <label for="server-ready-path">Ready path</label>
+                    <input id="server-ready-path" type="text" placeholder="/">
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="server-env">Environment names</label>
+                    <input id="server-env" type="text" placeholder="API_KEY, OTHER_VAR">
+                  </div>
+                  <div class="field">
+                    <label for="server-image">Sidecar image</label>
+                    <input id="server-image" type="text" placeholder="Use project image">
+                  </div>
+                  <div class="field">
+                    <label for="server-network">Network</label>
+                    <select id="server-network">
+                      <option value="bridge">bridge</option>
+                      <option value="none">none</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="server-memory">Memory</label>
+                    <input id="server-memory" type="text" placeholder="1g">
+                  </div>
+                  <div class="field">
+                    <label for="server-cpus">CPUs</label>
+                    <input id="server-cpus" type="text" placeholder="1">
+                  </div>
+                  <div class="field">
+                    <label for="server-pids">PIDs</label>
+                    <input id="server-pids" type="number" min="1">
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="server-start-timeout">Start timeout (ms)</label>
+                    <input id="server-start-timeout" type="number" min="1000">
+                  </div>
+                  <div class="field">
+                    <label for="server-idle-timeout">Idle timeout (ms)</label>
+                    <input id="server-idle-timeout" type="number" min="0">
+                  </div>
+                  <div class="field">
+                    <label for="server-tmpfs-size">Tmpfs size</label>
+                    <input id="server-tmpfs-size" type="text" placeholder="256m">
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="server-host">Upstream host</label>
+                    <input id="server-host" type="text" placeholder="127.0.0.1">
+                  </div>
+                  <label class="checkbox-field">
+                    <input id="server-read-only" type="checkbox">
+                    Read-only workspace
+                  </label>
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
+      </div>
+
+      <footer class="modal-footer">
+        <div class="modal-footer-start">
+          <button id="project-delete" type="button" class="btn btn-danger" hidden>Delete project</button>
+          <button id="project-reset" type="button" class="btn" hidden>Reset to default</button>
+        </div>
+        <div class="modal-footer-end">
+          <button id="project-cancel" type="button" class="btn">Cancel</button>
+          <button id="project-save" type="submit" class="btn btn-primary">Save project</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
 </body>
 </html>

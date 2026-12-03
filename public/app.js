@@ -21,6 +21,16 @@ const statusLabels = {
   failed: 'Failed',
   expired: 'Expired',
 };
+const defaultProjectTemplate = {
+  image: 'docker.io/library/node:24-bookworm',
+  command: 'npm ci --no-audit --no-fund && npm run build',
+  output: 'dist',
+};
+const projectName = id => projects.get(id)?.name || id;
+let editingProject;
+let repositorySearchRequest = 0;
+let repositoryTemplateRequest = 0;
+let repositorySearchTimer;
 
 function notice(message, clear = false) {
   clearTimeout(noticeTimer);
@@ -209,6 +219,10 @@ async function loadBranches(selected) {
   const request = ++branchRequest;
   const project = el('project').value;
   el('build-button').disabled = true;
+  if (!project || !projects.has(project)) {
+    el('branch').replaceChildren(new Option('Select a project', ''));
+    return;
+  }
   el('branch').replaceChildren(new Option('Loading branches…', ''));
   try {
     const branches = await api('projects/' + project + '/branches');
@@ -224,10 +238,25 @@ async function loadBranches(selected) {
   }
 }
 
+function updateProjectControls() {
+  const project = projects.get(el('project').value);
+  el('project-edit').disabled = !project;
+}
+
+async function loadProjects(selected) {
+  const list = await api('projects');
+  projects = new Map(list.map(project => [project.id, project]));
+  const previous = selected ?? el('project').value;
+  el('project').replaceChildren(...list.map(project => new Option(project.name, project.id)));
+  if (previous && projects.has(previous)) el('project').value = previous;
+  else if (list.length) el('project').value = list[0].id;
+  updateProjectControls();
+}
+
 async function loadHistory() {
   const sessions = await api('sessions');
   el('history').replaceChildren(new Option('Select a session', ''), ...sessions.map(session => new Option(
-    (projects.get(session.project) || session.project) + ' / ' + session.branch + ' / ' + session.sha.slice(0, 8), session.id,
+    projectName(session.project) + ' / ' + session.branch + ' / ' + session.sha.slice(0, 8), session.id,
   )));
   el('history').value = current?.id || '';
 }
@@ -286,19 +315,19 @@ function renderFeedback(feedback) {
 function show(session) {
   const changed = current?.id !== session.id;
   current = session;
-  const projectName = projects.get(session.project) || session.project;
+  const name = projectName(session.project);
   el('session').hidden = false;
   el('sidebar-empty').hidden = true;
   el('history').value = session.id;
   el('build-button').textContent = 'Build latest';
-  el('revision').textContent = projectName + ' / ' + session.branch;
+  el('revision').textContent = name + ' / ' + session.branch;
   const badge = el('status-badge');
   badge.className = 'status-badge status-' + session.status;
   badge.textContent = statusLabels[session.status] || session.status;
   el('copy-sha').textContent = session.sha.slice(0, 8);
   el('created').textContent = formatRelative(session.created);
   el('metadata').textContent = 'Session ' + session.id;
-  el('toolbar-title').textContent = projectName + ' / ' + session.branch;
+  el('toolbar-title').textContent = name + ' / ' + session.branch;
   el('toolbar-sub').textContent = session.sha.slice(0, 8) + ' · ' + (statusLabels[session.status] || session.status);
   el('pr').hidden = !session.pr_url;
   if (session.pr_url) el('pr').href = session.pr_url;
@@ -344,6 +373,7 @@ async function navigate(id, push = true) {
   if (view !== viewRequest || !current) return;
   if (projects.has(current.project)) {
     el('project').value = current.project;
+    updateProjectControls();
     await loadBranches(current.branch);
   }
 }
@@ -368,6 +398,335 @@ async function deleteCurrent() {
   await loadHistory();
   await navigate(null);
   notice('Session deleted.', true);
+}
+
+/* Projects */
+function showProjectError(message) {
+  el('project-error').textContent = message || '';
+  el('project-error').hidden = !message;
+}
+
+function hideRepositoryResults() {
+  repositorySearchRequest++;
+  el('repository-results').hidden = true;
+  el('repository-results').replaceChildren();
+}
+
+function setRepositoryMeta(repository) {
+  const meta = el('repository-meta');
+  meta.replaceChildren();
+  if (!repository) {
+    meta.hidden = true;
+    return;
+  }
+  const tag = document.createElement('span');
+  tag.className = 'tag ' + (repository.private ? 'tag-private' : 'tag-public');
+  tag.textContent = repository.private ? 'Private' : 'Public';
+  meta.append(tag);
+  if (repository.defaultBranch) {
+    const branch = document.createElement('span');
+    branch.textContent = 'Default branch: ' + repository.defaultBranch;
+    meta.append(branch);
+  }
+  if (repository.description) {
+    const description = document.createElement('span');
+    description.className = 'repo-meta-description';
+    description.textContent = repository.description;
+    meta.append(description);
+  }
+  const link = document.createElement('a');
+  link.href = repository.htmlUrl;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.textContent = 'Open on GitHub';
+  meta.append(link);
+  meta.hidden = false;
+}
+
+function renderRepositoryResults(result) {
+  const results = el('repository-results');
+  results.replaceChildren();
+  const repositories = result.repositories || [];
+  if (!repositories.length) {
+    const hint = document.createElement('p');
+    hint.className = 'repo-empty';
+    hint.textContent = result.needsToken
+      ? 'No token is configured. Enter owner/repo manually or configure a GitHub token.'
+      : 'No repositories found.';
+    results.append(hint);
+    results.hidden = false;
+    return;
+  }
+  for (const repository of repositories) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'repo-result';
+    const name = document.createElement('span');
+    name.className = 'repo-result-name';
+    name.textContent = repository.fullName;
+    const details = document.createElement('span');
+    details.className = 'repo-result-meta';
+    details.textContent = (repository.private ? 'Private' : 'Public')
+      + (repository.defaultBranch ? ' · ' + repository.defaultBranch : '')
+      + (repository.description ? ' · ' + repository.description : '');
+    button.append(name, details);
+    button.addEventListener('click', () => {
+      el('project-repository').value = repository.fullName;
+      hideRepositoryResults();
+      loadProjectTemplate();
+    });
+    results.append(button);
+  }
+  results.hidden = false;
+}
+
+async function searchRepositories(query) {
+  const request = ++repositorySearchRequest;
+  try {
+    const result = await api('github/repositories?query=' + encodeURIComponent(query));
+    if (request === repositorySearchRequest) renderRepositoryResults(result);
+  } catch (error) {
+    if (request !== repositorySearchRequest) return;
+    const results = el('repository-results');
+    results.replaceChildren();
+    const hint = document.createElement('p');
+    hint.className = 'repo-empty';
+    hint.textContent = error.message;
+    results.append(hint);
+    results.hidden = false;
+  }
+}
+
+function applyProjectTemplate(template) {
+  el('project-name').value = template.name || '';
+  el('project-image').value = template.image || defaultProjectTemplate.image;
+  el('project-command').value = template.command || defaultProjectTemplate.command;
+  el('project-output').value = template.output || defaultProjectTemplate.output;
+}
+
+async function loadProjectTemplate() {
+  const repository = el('project-repository').value.trim();
+  if (!repository) {
+    showProjectError('Enter a GitHub repository.');
+    return;
+  }
+  showProjectError('');
+  const request = ++repositoryTemplateRequest;
+  el('project-template').disabled = true;
+  el('project-save').disabled = true;
+  el('project-template-note').textContent = 'Loading repository…';
+  el('project-template-note').hidden = false;
+  try {
+    const result = await api('github/repository?repository=' + encodeURIComponent(repository));
+    if (request !== repositoryTemplateRequest) return;
+    hideRepositoryResults();
+    el('project-repository').value = result.repository.fullName;
+    setRepositoryMeta(result.repository);
+    applyProjectTemplate(result.template);
+    el('project-template-note').textContent =
+      'Template loaded from ' + result.repository.fullName + '. Adjust any field before saving.';
+  } catch (error) {
+    if (request !== repositoryTemplateRequest) return;
+    setRepositoryMeta(null);
+    el('project-template-note').hidden = true;
+    showProjectError(error.message);
+  } finally {
+    if (request === repositoryTemplateRequest) {
+      el('project-template').disabled = false;
+      el('project-save').disabled = false;
+    }
+  }
+}
+
+function setServerFields(server) {
+  el('project-server-details').open = Boolean(server);
+  el('project-server-enabled').checked = Boolean(server);
+  el('project-server-fields').hidden = !server;
+  el('server-workdir').value = server?.workdir || '';
+  el('server-command').value = server?.command || '';
+  el('server-port').value = server?.port ?? '';
+  el('server-paths').value = Array.isArray(server?.paths) ? server.paths.join(', ') : '';
+  el('server-ready-path').value = server?.readyPath || '';
+  el('server-env').value = Array.isArray(server?.env) ? server.env.join(', ') : '';
+  el('server-image').value = server?.image || '';
+  el('server-network').value = server?.network || 'bridge';
+  el('server-memory').value = server?.memory || '';
+  el('server-cpus').value = server?.cpus ?? '';
+  el('server-pids').value = server?.pids ?? '';
+  el('server-start-timeout').value = server?.startTimeout ?? '';
+  el('server-idle-timeout').value = server?.idleTimeout ?? '';
+  el('server-tmpfs-size').value = server?.tmpfsSize || '';
+  el('server-host').value = server?.host || '';
+  el('server-read-only').checked = server?.readOnly !== false;
+}
+
+function splitValues(value) {
+  return value.split(/[\n,]+/).map(item => item.trim()).filter(Boolean);
+}
+
+function optionalInteger(id, label) {
+  const raw = el(id).value.trim();
+  if (!raw) return undefined;
+  const number = Number(raw);
+  if (!Number.isInteger(number)) throw new Error(label + ' must be a whole number.');
+  return number;
+}
+
+function readServerFields() {
+  if (!el('project-server-enabled').checked) return undefined;
+  const command = el('server-command').value.trim();
+  if (!command) throw new Error('Enter the sidecar start command.');
+  const port = optionalInteger('server-port', 'Sidecar port');
+  if (port === undefined) throw new Error('Enter the sidecar port.');
+  const paths = splitValues(el('server-paths').value);
+  if (!paths.length) throw new Error('Enter at least one sidecar proxy path.');
+
+  const server = { command, port, paths };
+  const workdir = el('server-workdir').value.trim();
+  if (workdir) server.workdir = workdir;
+  const readyPath = el('server-ready-path').value.trim();
+  if (readyPath) server.readyPath = readyPath;
+  const env = splitValues(el('server-env').value);
+  if (env.length) server.env = env;
+  const image = el('server-image').value.trim();
+  if (image) server.image = image;
+  const network = el('server-network').value;
+  if (network) server.network = network;
+  server.readOnly = el('server-read-only').checked;
+  const memory = el('server-memory').value.trim();
+  if (memory) server.memory = memory;
+  const cpus = el('server-cpus').value.trim();
+  if (cpus) server.cpus = cpus;
+  const pids = optionalInteger('server-pids', 'PIDs');
+  if (pids !== undefined) server.pids = pids;
+  const startTimeout = optionalInteger('server-start-timeout', 'Start timeout');
+  if (startTimeout !== undefined) server.startTimeout = startTimeout;
+  const idleTimeout = optionalInteger('server-idle-timeout', 'Idle timeout');
+  if (idleTimeout !== undefined) server.idleTimeout = idleTimeout;
+  const tmpfsSize = el('server-tmpfs-size').value.trim();
+  if (tmpfsSize) server.tmpfsSize = tmpfsSize;
+  const host = el('server-host').value.trim();
+  if (host) server.host = host;
+  return server;
+}
+
+function readProjectForm() {
+  const repository = el('project-repository').value.trim();
+  if (!repository) throw new Error('Enter a GitHub repository.');
+  const name = el('project-name').value.trim();
+  if (!name) throw new Error('Enter a project name.');
+  const image = el('project-image').value.trim();
+  if (!image) throw new Error('Enter a container image.');
+  const command = el('project-command').value.trim();
+  if (!command) throw new Error('Enter a build command.');
+  const output = el('project-output').value.trim();
+  if (!output) throw new Error('Enter an output directory.');
+  const project = { repository, name, image, command, output };
+  const server = readServerFields();
+  if (server) project.server = server;
+  return project;
+}
+
+function openProjectDialog(project) {
+  editingProject = project || null;
+  el('project-form').reset();
+  showProjectError('');
+  hideRepositoryResults();
+  setRepositoryMeta(null);
+  el('project-template-note').hidden = true;
+  el('project-dialog-title').textContent = project ? 'Edit project' : 'Add project';
+  el('project-dialog-subtitle').textContent = project
+    ? (project.builtin
+      ? 'Built-in project from projects.json. Changes can be reset later.'
+      : 'Custom project stored in the VibeCheck data directory.')
+    : 'Add a GitHub repository and adjust its build configuration.';
+  el('project-repository').value = project?.repository || '';
+  el('project-name').value = project?.name || '';
+  el('project-image').value = project?.image || defaultProjectTemplate.image;
+  el('project-command').value = project?.command || defaultProjectTemplate.command;
+  el('project-output').value = project?.output || defaultProjectTemplate.output;
+  setServerFields(project?.server);
+  el('project-delete').hidden = !project || project.builtin;
+  el('project-reset').hidden = !project || !project.builtin || !project.overridden;
+  el('project-save').disabled = false;
+  el('project-template').disabled = false;
+  el('project-dialog').showModal();
+  el('project-repository').focus();
+}
+
+async function afterProjectChange(id) {
+  await loadProjects(id);
+  await loadHistory();
+  if (current?.project === id) await refresh(current.id, viewRequest).catch(() => {});
+  await loadBranches();
+}
+
+async function saveProject(event) {
+  event.preventDefault();
+  showProjectError('');
+  let project;
+  try {
+    project = readProjectForm();
+  } catch (error) {
+    showProjectError(error.message);
+    return;
+  }
+  const save = el('project-save');
+  save.disabled = true;
+  try {
+    const result = editingProject
+      ? await api('projects/' + editingProject.id, project, 'PUT')
+      : await api('projects', project);
+    el('project-dialog').close();
+    await afterProjectChange(result.id);
+    notice(editingProject ? 'Project updated.' : 'Project added.', true);
+  } catch (error) {
+    if (el('project-dialog').open) showProjectError(error.message);
+    else notice(error.message);
+  } finally {
+    save.disabled = false;
+  }
+}
+
+async function resetProject() {
+  if (!editingProject?.builtin || !editingProject.overridden) return;
+  if (!confirm('Reset this project to the default configuration from projects.json?')) return;
+  const id = editingProject.id;
+  const button = el('project-reset');
+  button.disabled = true;
+  try {
+    await api('projects/' + id + '/reset', {}, 'POST');
+    el('project-dialog').close();
+    await afterProjectChange(id);
+    notice('Project reset to its default configuration.', true);
+  } catch (error) {
+    if (el('project-dialog').open) showProjectError(error.message);
+    else notice(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function deleteProject() {
+  if (!editingProject || editingProject.builtin) return;
+  if (!confirm('Delete this project? Existing sessions remain, but they cannot be rebuilt after the project is removed.')) return;
+  const id = editingProject.id;
+  const button = el('project-delete');
+  button.disabled = true;
+  try {
+    await api('projects/' + id, undefined, 'DELETE');
+    el('project-dialog').close();
+    await loadProjects();
+    await loadHistory();
+    if (current?.project === id) await refresh(current.id, viewRequest).catch(() => {});
+    await loadBranches();
+    notice('Project deleted.', true);
+  } catch (error) {
+    if (el('project-dialog').open) showProjectError(error.message);
+    else notice(error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 act('build', 'submit', async () => {
@@ -429,7 +788,7 @@ act('share', 'click', async () => {
 act('handoff', 'click', async () => {
   const { project, repository, branch, sha, pr_url, description, note, feedback } = current;
   const lines = [
-    'VibeCheck: ' + (projects.get(project) || project),
+    'VibeCheck: ' + projectName(project),
     'Repository: https://github.com/' + repository,
     'Branch: ' + branch,
     'Commit: ' + sha,
@@ -442,16 +801,60 @@ act('handoff', 'click', async () => {
 });
 act('fullscreen', 'click', () => el('viewport').requestFullscreen());
 el('history').addEventListener('change', () => navigate(el('history').value).catch(error => notice(error.message)));
-el('project').addEventListener('change', () => loadBranches());
+el('project').addEventListener('change', () => {
+  updateProjectControls();
+  loadBranches().catch(error => notice(error.message));
+});
+el('project-add').addEventListener('click', () => openProjectDialog(null));
+el('project-edit').addEventListener('click', () => {
+  const project = projects.get(el('project').value);
+  if (project) openProjectDialog(project);
+});
+el('project-close').addEventListener('click', () => el('project-dialog').close());
+el('project-cancel').addEventListener('click', () => el('project-dialog').close());
+el('project-template').addEventListener('click', loadProjectTemplate);
+el('project-delete').addEventListener('click', deleteProject);
+el('project-reset').addEventListener('click', resetProject);
+el('project-server-enabled').addEventListener('change', () => {
+  el('project-server-fields').hidden = !el('project-server-enabled').checked;
+});
+el('project-form').addEventListener('submit', saveProject);
+el('project-repository').addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  loadProjectTemplate();
+});
+el('project-repository').addEventListener('change', () => {
+  if (!el('project-repository').value.trim() || !el('repository-meta').hidden) return;
+  loadProjectTemplate();
+});
+el('project-repository').addEventListener('input', () => {
+  setRepositoryMeta(null);
+  el('project-template-note').hidden = true;
+  clearTimeout(repositorySearchTimer);
+  const query = el('project-repository').value.trim();
+  if (query.length < 2) {
+    hideRepositoryResults();
+    return;
+  }
+  repositorySearchTimer = setTimeout(() => searchRepositories(query), 300);
+});
+el('project-dialog').addEventListener('click', event => {
+  if (event.target === el('project-dialog')) el('project-dialog').close();
+});
+el('project-dialog').addEventListener('close', () => {
+  clearTimeout(repositorySearchTimer);
+  repositorySearchRequest++;
+  repositoryTemplateRequest++;
+  hideRepositoryResults();
+});
 window.addEventListener('popstate', () => navigate(fromLocation(), false).catch(error => notice(error.message)));
 
 async function start() {
-  const list = await api('projects');
-  projects = new Map(list.map(project => [project.id, project.name]));
-  el('project').replaceChildren(...list.map(project => new Option(project.name, project.id)));
+  await loadProjects();
   await loadHistory();
   if (fromLocation()) await navigate(fromLocation(), false);
-  else if (list.length) await loadBranches();
+  else await loadBranches();
 }
 start().catch(error => notice(error.message));
 

@@ -5,5 +5,6 @@
 !builds.mjs
 !sidecars.mjs
 !sidecar-relay.mjs
+!projects.mjs
 !public/
 !public/**

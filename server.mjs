@@ -10,6 +10,9 @@ import {
   clearSidecars, matchesSidecarPath, prepareSidecars, proxyToSidecar, proxyUpgrade,
   stopIdleSidecars, stopSidecar,
 } from './sidecars.mjs';
+import {
+  createProjectStore, normalizeRepository, templateForRepository, validateProject,
+} from './projects.mjs';
 
 const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
 
@@ -49,52 +52,18 @@ function previewDomainFor(host) {
   const index = dashboardAuthorities.indexOf(host);
   return previewDomains[index] ?? previewDomains[0];
 }
-const projects = demo?.projects ?? JSON.parse(await readFile(new URL('./projects.json', import.meta.url), 'utf8'));
-for (const [id, project] of Object.entries(projects)) {
-  if (!/^[a-z0-9-]+$/.test(id) || !/^[\w.-]+\/[\w.-]+$/.test(project.repository)
-      || project.remote !== 'https://github.com/' + project.repository + '.git'
-      || !/^[\w-]+(?:\.[\w-]+)*$/.test(project.output)
-      || !project.name || !project.image || !project.command) {
-    throw new Error('Invalid project configuration for ' + id);
-  }
-  if (project.server !== undefined) validateServer(id, project.server);
+const baseProjectConfigs = demo?.projects
+  ?? JSON.parse(await readFile(new URL('./projects.json', import.meta.url), 'utf8'));
+const baseProjects = {};
+for (const [id, project] of Object.entries(baseProjectConfigs)) {
+  // The remote is always derived from the repository; ignore stale values in
+  // hand-edited projects.json files.
+  const config = { ...project };
+  delete config.remote;
+  baseProjects[id] = validateProject(id, config);
 }
-
-function validateServer(id, server) {
-  const validSize = value => typeof value === 'string'
-    && /^\d+(?:\.\d+)?(?:[kmg])?$/i.test(value) && Number.parseFloat(value) > 0;
-  const validCpus = value => {
-    const number = Number(value);
-    return (typeof value === 'number' || typeof value === 'string') && Number.isFinite(number) && number > 0;
-  };
-  const invalid = !server || typeof server !== 'object' || Array.isArray(server)
-    || typeof server.command !== 'string' || !server.command.trim()
-    || !Number.isInteger(server.port) || server.port < 1 || server.port > 65535
-    || !Array.isArray(server.paths) || !server.paths.length
-    || server.paths.some(path => typeof path !== 'string' || !path.startsWith('/')
-      || path.includes('?') || path.includes('#'))
-    || (server.readyPath !== undefined
-      && (typeof server.readyPath !== 'string' || !server.readyPath.startsWith('/')))
-    || (server.workdir !== undefined
-      && (typeof server.workdir !== 'string' || !/^[\w.-]+(?:\/[\w.-]+)*$/.test(server.workdir)
-        || server.workdir.split('/').includes('..')))
-    || (server.image !== undefined && (typeof server.image !== 'string' || !server.image.trim()))
-    || (server.env !== undefined && (!Array.isArray(server.env)
-      || server.env.some(name => typeof name !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(name))))
-    || (server.readOnly !== undefined && typeof server.readOnly !== 'boolean')
-    || (server.network !== undefined && !['bridge', 'none'].includes(server.network))
-    || (server.memory !== undefined && !validSize(server.memory))
-    || (server.cpus !== undefined && !validCpus(server.cpus))
-    || (server.pids !== undefined && (!Number.isInteger(server.pids) || server.pids < 1))
-    || (server.startTimeout !== undefined
-      && (!Number.isInteger(server.startTimeout) || server.startTimeout < 1000))
-    || (server.idleTimeout !== undefined
-      && (!Number.isInteger(server.idleTimeout) || server.idleTimeout < 0))
-    || (server.tmpfsSize !== undefined && !validSize(server.tmpfsSize))
-    || (server.host !== undefined
-      && (typeof server.host !== 'string' || !/^[a-zA-Z0-9.:-]+$/.test(server.host)));
-  if (invalid) throw new Error('Invalid server configuration for ' + id);
-}
+let projects;
+let projectStore;
 let token = (tokenValue || '').trim();
 if (!token && tokenFile) {
   try {
@@ -125,6 +94,8 @@ db.exec(`
     author TEXT NOT NULL, category TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
   );
 `);
+projectStore = createProjectStore({ db, baseProjects });
+projects = projectStore.snapshot();
 const sessionById = db.prepare('SELECT * FROM sessions WHERE id = ?');
 const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const previewLifetime = 7 * 24 * 60 * 60 * 1000;
@@ -161,18 +132,64 @@ function branches(project) {
   return result;
 }
 
+function githubHeaders() {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'vibecheck',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  return headers;
+}
+
+async function githubJson(pathname, { timeout = 8000 } = {}) {
+  let response;
+  try {
+    response = await fetch('https://api.github.com' + pathname, {
+      headers: githubHeaders(),
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch {
+    throw new HttpError(502, 'Could not reach GitHub.');
+  }
+  if (!response.ok) {
+    let message = 'GitHub request failed.';
+    if (response.status === 401) message = 'GitHub rejected the configured token.';
+    else if (response.status === 404) {
+      message = 'Repository not found or not accessible with the configured token.';
+    } else if (response.status === 403 || response.status === 429) {
+      message = response.headers.get('x-ratelimit-remaining') === '0'
+        ? 'GitHub API rate limit reached. Try again later.'
+        : 'GitHub denied the request.';
+    }
+    throw new HttpError(response.status === 404 ? 404 : 502, message);
+  }
+  return response.json();
+}
+
+function repositoryView(repository) {
+  return {
+    fullName: repository.full_name,
+    name: repository.name,
+    owner: repository.owner?.login || repository.full_name.split('/')[0],
+    private: Boolean(repository.private),
+    defaultBranch: repository.default_branch || '',
+    description: repository.description || '',
+    htmlUrl: repository.html_url || 'https://github.com/' + repository.full_name,
+    updatedAt: repository.updated_at || null,
+  };
+}
+
 async function findPullRequest(project, branch) {
   if (demo) return demo.pullRequest(project, branch);
-  const url = new URL('https://api.github.com/repos/' + project.repository + '/pulls');
-  url.searchParams.set('head', project.repository.split('/')[0] + ':' + branch);
-  url.searchParams.set('state', 'open');
-  url.searchParams.set('per_page', '1');
+  const query = new URLSearchParams({
+    head: project.repository.split('/')[0] + ':' + branch,
+    state: 'open',
+    per_page: '1',
+  });
   try {
-    const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'vibecheck' };
-    if (token) headers.Authorization = 'Bearer ' + token;
-    const response = await fetch(url, { headers, signal: AbortSignal.timeout(4000) });
-    if (!response.ok) return {};
-    const [pr] = await response.json();
+    const [pr] = await githubJson('/repos/' + project.repository.split('/').map(encodeURIComponent).join('/')
+      + '/pulls?' + query, { timeout: 4000 });
     return pr ? {
       url: 'https://github.com/' + project.repository + '/pull/' + pr.number,
       description: pr.body?.slice(0, 20_000) || '',
@@ -415,7 +432,38 @@ async function handle(request, response) {
     + previewDomains.map(domain => scheme + authority(domain)).join(' ')
     + "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
   if (method === 'GET' && pathname === '/api/projects') {
-    return json(response, 200, Object.entries(projects).map(([id, project]) => ({ id, name: project.name })));
+    return json(response, 200, projectStore.list());
+  }
+  if (method === 'GET' && pathname === '/api/github/repositories') {
+    const query = (url.searchParams.get('query') || '').trim().slice(0, 100);
+    if (query) {
+      const result = await githubJson('/search/repositories?' + new URLSearchParams({
+        q: query, per_page: '30', sort: 'updated', order: 'desc',
+      }));
+      return json(response, 200, { repositories: (result.items || []).map(repositoryView) });
+    }
+    if (!token) return json(response, 200, { repositories: [], needsToken: true });
+    const result = await githubJson('/user/repos?' + new URLSearchParams({
+      per_page: '50', sort: 'updated', affiliation: 'owner,collaborator,organization_member',
+    }));
+    return json(response, 200, { repositories: (Array.isArray(result) ? result : []).map(repositoryView) });
+  }
+  if (method === 'GET' && pathname === '/api/github/repository') {
+    const repository = normalizeRepository(url.searchParams.get('repository') || '');
+    const [owner, name] = repository.split('/');
+    const result = await githubJson('/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name));
+    const fullName = result.full_name || repository;
+    return json(response, 200, {
+      repository: repositoryView({ ...result, full_name: fullName }),
+      template: templateForRepository(fullName),
+    });
+  }
+  if (method === 'POST' && pathname === '/api/projects') {
+    const input = await readBody(request);
+    const result = projectStore.create(input);
+    projects = projectStore.snapshot();
+    branchRequests.clear();
+    return json(response, 201, projectStore.view(result.id));
   }
   if (method === 'GET' && pathname === '/api/sessions') {
     return json(response, 200, db.prepare(`
@@ -425,6 +473,32 @@ async function handle(request, response) {
   const projectRoute = /^\/api\/projects\/([a-z0-9-]+)\/branches$/.exec(pathname);
   if (method === 'GET' && projectRoute && Object.hasOwn(projects, projectRoute[1])) {
     return json(response, 200, await branches(projects[projectRoute[1]]));
+  }
+  const projectMutationRoute = /^\/api\/projects\/([a-z0-9-]+)(?:\/(reset))?$/.exec(pathname);
+  if (projectMutationRoute) {
+    const [, id, action] = projectMutationRoute;
+    if (action === 'reset') {
+      if (method !== 'POST') throw new HttpError(404, 'Not found.');
+      checkOrigin(request);
+      projectStore.reset(id);
+      projects = projectStore.snapshot();
+      branchRequests.clear();
+      return json(response, 200, projectStore.view(id));
+    }
+    if (method === 'PUT') {
+      const input = await readBody(request);
+      projectStore.update(id, input);
+      projects = projectStore.snapshot();
+      branchRequests.clear();
+      return json(response, 200, projectStore.view(id));
+    }
+    if (method === 'DELETE') {
+      checkOrigin(request);
+      projectStore.remove(id);
+      projects = projectStore.snapshot();
+      branchRequests.clear();
+      return json(response, 200, { id, deleted: true });
+    }
   }
   if (method === 'POST' && pathname === '/api/sessions') {
     const input = await readBody(request);
@@ -556,7 +630,7 @@ const server = createServer((request, response) => {
   response.setHeader('Referrer-Policy', 'no-referrer');
   handle(request, response).catch(error => {
     if (response.headersSent) return response.destroy();
-    if (!(error instanceof HttpError)) {
+    if (!error.status) {
       logError('Request failed ' + request.method + ' ' + request.url + ': ' + (error.stack || error.message));
     }
     json(response, error.status || 500, { error: error.status ? error.message : 'Request failed.' });

@@ -13,6 +13,8 @@ feedback remain in SQLite until you delete them.
   served at `https://<preview-domain>/<session-id>/`.
 - **Server sidecars** for projects that need a live API or runtime behind their
   static preview (for example, CopilotKit).
+- **Project management** with GitHub repository search, prefilled build
+  templates, editable configurations, and a SQLite overlay over `projects.json`.
 - **Session history** with status badges, relative timestamps, and click-to-copy
   commit SHAs.
 - **Delete sessions** and their preview files from the dashboard.
@@ -77,6 +79,32 @@ Allowlisted repositories live in `projects.json`:
   }
 }
 ```
+
+`projects.json` is the base allowlist. The dashboard can also add and edit
+projects; those changes are stored in `data/sessions.sqlite` and layered over
+the JSON file at startup. The file can remain read-only in production. Use the
+dashboard’s **Reset to default** action to remove an override for a built-in
+project. The `remote` field is optional; VibeCheck derives it from `repository`.
+
+## Managing projects
+
+Use **Add** or **Edit** next to the Project dropdown to open the project modal.
+The modal lets you:
+
+- Search repositories visible to `VIBECHECK_GITHUB_TOKEN` and select one, or
+  paste an `owner/repo` value or GitHub URL.
+- Load a prefilled template (Node 24, npm build, `dist`) and adjust the image,
+  build command, and output directory.
+- Configure an optional server sidecar with the same fields supported by
+  `projects.json`.
+- Edit built-in projects or reset them to their `projects.json` defaults.
+- Delete custom projects.
+
+Public repositories can be loaded without a token. Private repositories and
+private repository search require a token with access to those repositories
+(Contents: Read and Pull requests: Read for builds). The token is never returned
+to the browser. Existing sessions stay pinned to their commit; changing a
+project’s repository only affects future builds.
 
 ## Server sidecars
 
@@ -147,6 +175,7 @@ need a new build because their workspace was not retained.
 
 ```
 server.mjs         HTTP server, API, sessions, SQLite
+projects.mjs       Project validation, templates, SQLite overlay
 builds.mjs         Git fetch + container build + static publish
 sidecars.mjs       Sidecar lifecycle + HTTP/upgrade proxy
 sidecar-relay.mjs  Trusted Unix-socket-to-TCP relay for sidecars
@@ -154,6 +183,9 @@ public/            Dashboard (index.html, style.css, app.js)
 demo.mjs           Demo launcher
 demo-fixtures.mjs  Demo projects/branches/builds
 demo-preview/      Sample game served by the demo
+projects.test.mjs  Project normalization/store tests
 Dockerfile         Production image
 docker-entrypoint.sh
 ```
+
+Run the focused project tests with `npm test`.
