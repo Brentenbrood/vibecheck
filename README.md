@@ -11,6 +11,9 @@ feedback remain in SQLite until you delete them.
 
 - **Live previews** of any allowlisted repository/branch, pinned to a commit and
   served at `https://<preview-domain>/<session-id>/`.
+- **Saved retention**: keep a preview past the normal seven-day expiry.
+- **OpenCode worktree sessions** that watch a local worktree and redeploy the
+  same preview URL when files change.
 - **Server sidecars** for projects that need a live API or runtime behind their
   static preview (for example, CopilotKit).
 - **Project management** with GitHub repository search, prefilled build
@@ -59,6 +62,7 @@ names:
 | `VIBECHECK_PREVIEW_DOMAIN` / `VIBECHECK_PREVIEW_DOMAINS` | Comma-separated preview domains, paired by order |
 | `VIBECHECK_PUBLIC_PORT` | Public HTTPS port used to build links (`443` in production) |
 | `VIBECHECK_DATA_DIR` | Persistent data directory (SQLite + previews) |
+| `VIBECHECK_WORKTREE_ROOT` | Absolute container path of the OpenCode worktree root; enables worktree watch sessions |
 | `VIBECHECK_GITHUB_TOKEN` | GitHub token (Contents: Read, Pull requests: Read) |
 | `VIBECHECK_GITHUB_TOKEN_FILE` | Path to a file containing the GitHub token |
 | `VIBECHECK_HOST_DATA_DIR` | Host path of the data dir for build and sidecar bind mounts |
@@ -171,18 +175,64 @@ View server logs with `docker logs vibecheck-server-<session-id>` and VibeCheck
 logs for start/stop/readiness failures. Sessions built before sidecar support
 need a new build because their workspace was not retained.
 
+## OpenCode worktree sessions
+
+VibeCheck can watch a local OpenCode worktree and keep one stable preview
+session updated as the worktree changes. This is for testing an agent's working
+tree without pushing a branch or creating a new GitHub session.
+
+Set `VIBECHECK_WORKTREE_ROOT` to a directory containing the worktrees, and mount
+it read-only. Worktree `.git` files point at the main repository's gitdir, so the
+main checkouts must also be readable at their original absolute paths:
+
+```yaml
+volumes:
+  - /home/opencode/.local/share/opencode/worktree:/worktrees:ro
+  - /workspace:/workspace:ro
+environment:
+  VIBECHECK_WORKTREE_ROOT: /worktrees
+```
+
+Choose **OpenCode worktree** in the build panel, pick a discovered worktree, and
+press **Watch worktree**. The worktree's `origin` remote is matched to an existing
+project; the project supplies the image, build command, and output directory.
+Uncommitted and untracked files are part of the deployed source.
+
+After creation, edits debounce for 1.5 seconds and rebuild the same session. The
+previous preview stays visible while the build runs, and the iframe reloads when
+the new build is published. A failed build leaves the last good preview in place.
+Deleting or expiring the session stops its watcher. Worktrees removed from disk
+mark their session failed on the next build attempt; the last good preview remains
+until its normal expiry.
+
+Sessions still expire seven days after their last successful build unless
+**Keep preview after 7 days** is checked. Because every successful watch rebuild
+refreshes that clock, an actively edited worktree stays alive; an idle one closes
+like any other session. The worktree feature is disabled when
+`VIBECHECK_WORKTREE_ROOT` is unset.
+
 ## Layout
 
 ```
 server.mjs         HTTP server, API, sessions, SQLite
+sessions.mjs       Session schema/migration, preview availability, expiry
+worktrees.mjs      Worktree discovery, metadata, safe path resolution
+workspace.mjs      Worktree-to-build-workspace sync
+watchers.mjs       Debounced worktree change watchers
 projects.mjs       Project validation, templates, SQLite overlay
 builds.mjs         Git fetch + container build + static publish
 sidecars.mjs       Sidecar lifecycle + HTTP/upgrade proxy
 sidecar-relay.mjs  Trusted Unix-socket-to-TCP relay for sidecars
-public/            Dashboard (index.html, style.css, app.js)
+public/            Dashboard (index.html, style.css, app.js, state.mjs)
 demo.mjs           Demo launcher
 demo-fixtures.mjs  Demo projects/branches/builds
 demo-preview/      Sample game served by the demo
+sessions.test.mjs  Session migration/retention tests
+worktrees.test.mjs Worktree discovery/path tests
+workspace.test.mjs Worktree sync tests
+watchers.test.mjs  Watcher debounce/filter tests
+builds.test.mjs    Workspace preparation/publish tests
+ui-state.test.mjs  Dashboard control-state tests
 projects.test.mjs  Project normalization/store tests
 Dockerfile         Production image
 docker-entrypoint.sh

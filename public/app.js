@@ -1,3 +1,5 @@
+import { manualRebuildVisible, sourceModeState } from './state.mjs';
+
 const el = id => document.getElementById(id);
 let projects = new Map();
 let current;
@@ -31,6 +33,7 @@ let editingProject;
 let repositorySearchRequest = 0;
 let repositoryTemplateRequest = 0;
 let repositorySearchTimer;
+let worktreesLoaded = false;
 
 function notice(message, clear = false) {
   clearTimeout(noticeTimer);
@@ -218,7 +221,8 @@ function renderDescription(markdown) {
 async function loadBranches(selected) {
   const request = ++branchRequest;
   const project = el('project').value;
-  el('build-button').disabled = true;
+  const gitMode = el('source').value !== 'worktree';
+  if (gitMode) el('build-button').disabled = true;
   if (!project || !projects.has(project)) {
     el('branch').replaceChildren(new Option('Select a project', ''));
     return;
@@ -234,7 +238,9 @@ async function loadBranches(selected) {
     el('branch').replaceChildren(new Option('Branches unavailable', ''));
     notice(error.message);
   } finally {
-    if (request === branchRequest) el('build-button').disabled = false;
+    if (request === branchRequest) {
+      el('build-button').disabled = gitMode ? false : !el('worktree').value;
+    }
   }
 }
 
@@ -253,31 +259,111 @@ async function loadProjects(selected) {
   updateProjectControls();
 }
 
+function updateBuildButton() {
+  if (el('source').value === 'worktree') {
+    el('build-button').disabled = !el('worktree').value;
+  }
+}
+
+async function loadWorktrees() {
+  worktreesLoaded = true;
+  el('worktree').replaceChildren(new Option('Loading worktrees…', ''));
+  try {
+    const result = await api('worktrees');
+    if (!result.configured) {
+      el('worktree').replaceChildren(new Option('Worktree access is not configured', ''));
+      el('worktree-hint').textContent = 'Set VIBECHECK_WORKTREE_ROOT and mount the OpenCode worktree root.';
+      return;
+    }
+    if (!result.worktrees.length) {
+      el('worktree').replaceChildren(new Option('No OpenCode worktrees found', ''));
+      el('worktree-hint').textContent = 'No worktrees were found under the configured root.';
+      return;
+    }
+    const options = [new Option('Select a worktree', '')];
+    let unmatched = 0;
+    let dirty = 0;
+    for (const worktree of result.worktrees) {
+      const option = new Option(
+        worktree.name + ' · ' + (worktree.branch || 'unknown') + ' · '
+          + (worktree.projectName || worktree.repository || 'no matching project')
+          + (worktree.dirty ? ' (uncommitted changes)' : ''),
+        worktree.id,
+      );
+      option.disabled = !worktree.project;
+      if (!worktree.project) unmatched++;
+      if (worktree.dirty) dirty++;
+      options.push(option);
+    }
+    el('worktree').replaceChildren(...options);
+    el('worktree-hint').textContent = unmatched
+      ? 'Add a matching project before watching ' + unmatched + ' unmatched worktree(s).'
+      : dirty ? 'Uncommitted changes in a worktree are deployed automatically.' : '';
+    updateBuildButton();
+  } catch (error) {
+    el('worktree').replaceChildren(new Option('Worktrees unavailable', ''));
+    el('worktree-hint').textContent = error.message;
+  }
+}
+
+function setSourceMode(mode) {
+  const state = sourceModeState(mode);
+  el('source').value = mode;
+  el('git-source').hidden = mode !== 'git';
+  el('worktree-source').hidden = mode === 'git';
+  el('project').disabled = state.projectDisabled;
+  el('branch').disabled = state.branchDisabled;
+  el('worktree').disabled = state.worktreeDisabled;
+  el('project').required = state.projectRequired;
+  el('branch').required = state.branchRequired;
+  el('worktree').required = state.worktreeRequired;
+  el('build-button').textContent = state.buttonLabel;
+  if (mode !== 'git') {
+    el('build-button').disabled = !el('worktree').value;
+    if (!worktreesLoaded) loadWorktrees().catch(error => notice(error.message));
+  } else {
+    el('build-button').disabled = false;
+  }
+}
+
 async function loadHistory() {
   const sessions = await api('sessions');
-  el('history').replaceChildren(new Option('Select a session', ''), ...sessions.map(session => new Option(
-    projectName(session.project) + ' / ' + session.branch + ' / ' + session.sha.slice(0, 8), session.id,
-  )));
+  el('history').replaceChildren(new Option('Select a session', ''), ...sessions.map(session => {
+    const label = session.source === 'worktree'
+      ? projectName(session.project) + ' / ' + (session.worktree || 'worktree') + ' / watch'
+      : projectName(session.project) + ' / ' + session.branch + ' / ' + session.sha.slice(0, 8);
+    return new Option(label, session.id);
+  }));
   el('history').value = current?.id || '';
 }
 
 function previewMessage(session) {
   const elapsed = Math.max(0, Math.floor((Date.now() - session.created) / 1000));
+  const watched = session.source === 'worktree';
   switch (session.status) {
     case 'queued': return 'Waiting for a build slot… ' + elapsed + 's';
-    case 'building': return 'Building the pinned commit… ' + elapsed + 's';
+    case 'building': return watched
+      ? 'Building the watched worktree… ' + elapsed + 's'
+      : 'Building the pinned commit… ' + elapsed + 's';
     case 'failed': return 'Build failed. Review the error log below, then rebuild.';
     case 'expired': return 'Preview expired. Rebuild this commit to run it again.';
     default: return 'Preview unavailable. Rebuild this commit to run it again.';
   }
 }
 
+function previewSource(session) {
+  if (!session.preview) return null;
+  if (!session.built) return session.preview;
+  return session.preview + (session.preview.includes('?') ? '&' : '?') + 'v=' + session.built;
+}
+
 function renderPreview(session) {
-  const hasPreview = Boolean(session.preview);
+  const source = previewSource(session);
+  const hasPreview = Boolean(source);
   el('open').hidden = !hasPreview;
   el('reload-preview').hidden = !hasPreview;
   el('fullscreen').hidden = !hasPreview || !document.fullscreenEnabled;
-  el('retry').hidden = !['expired', 'failed'].includes(session.status);
+  el('retry').hidden = !manualRebuildVisible(session);
   el('download-error').hidden = !session.error;
   el('error').hidden = !session.error;
   el('error').textContent = session.error || '';
@@ -290,13 +376,14 @@ function renderPreview(session) {
     return;
   }
   el('open').href = session.preview;
-  if (frame?.src === session.preview) return;
+  if (frame?.dataset.source === source) return;
   frame?.remove();
   frame = document.createElement('iframe');
   frame.title = 'Application preview';
   frame.allowFullscreen = true;
+  frame.dataset.source = source;
   frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
-  frame.src = session.preview;
+  frame.src = source;
   el('viewport').append(frame);
 }
 
@@ -316,18 +403,30 @@ function show(session) {
   const changed = current?.id !== session.id;
   current = session;
   const name = projectName(session.project);
+  const revision = session.source === 'worktree' ? (session.worktree || 'worktree') : session.branch;
   el('session').hidden = false;
   el('sidebar-empty').hidden = true;
   el('history').value = session.id;
-  el('build-button').textContent = 'Build latest';
-  el('revision').textContent = name + ' / ' + session.branch;
+  el('build-button').textContent = el('source').value === 'worktree' ? 'Watch worktree' : 'Build latest';
+  el('revision').textContent = name + ' / ' + revision;
   const badge = el('status-badge');
   badge.className = 'status-badge status-' + session.status;
   badge.textContent = statusLabels[session.status] || session.status;
   el('copy-sha').textContent = session.sha.slice(0, 8);
   el('created').textContent = formatRelative(session.created);
   el('metadata').textContent = 'Session ' + session.id;
-  el('toolbar-title').textContent = name + ' / ' + session.branch;
+  if (session.source === 'worktree') {
+    el('watch-info').hidden = false;
+    el('watch-info').textContent = (session.watch && session.status !== 'expired' ? 'Watching ' : 'Watch stopped · ')
+      + (session.worktree || 'worktree')
+      + (session.built ? ' · last deployed ' + formatRelative(session.built) : '');
+  } else {
+    el('watch-info').hidden = !session.built;
+    el('watch-info').textContent = session.built ? 'Last deployed ' + formatRelative(session.built) : '';
+  }
+  el('session-retain').checked = Boolean(session.retain);
+  el('session-retain').disabled = session.status === 'expired';
+  el('toolbar-title').textContent = name + ' / ' + revision;
   el('toolbar-sub').textContent = session.sha.slice(0, 8) + ' · ' + (statusLabels[session.status] || session.status);
   el('pr').hidden = !session.pr_url;
   if (session.pr_url) el('pr').href = session.pr_url;
@@ -353,7 +452,7 @@ function resetWorkspace() {
   frame = null;
   el('session').hidden = true;
   el('sidebar-empty').hidden = false;
-  el('build-button').textContent = 'Build preview';
+  el('build-button').textContent = sourceModeState(el('source').value).buttonLabel;
   el('toolbar-title').textContent = 'No session selected';
   el('toolbar-sub').textContent = '';
   el('empty-state').hidden = false;
@@ -659,6 +758,8 @@ async function afterProjectChange(id) {
   await loadHistory();
   if (current?.project === id) await refresh(current.id, viewRequest).catch(() => {});
   await loadBranches();
+  worktreesLoaded = false;
+  if (el('source').value === 'worktree') await loadWorktrees();
 }
 
 async function saveProject(event) {
@@ -720,6 +821,8 @@ async function deleteProject() {
     await loadHistory();
     if (current?.project === id) await refresh(current.id, viewRequest).catch(() => {});
     await loadBranches();
+    worktreesLoaded = false;
+    if (el('source').value === 'worktree') await loadWorktrees();
     notice('Project deleted.', true);
   } catch (error) {
     if (el('project-dialog').open) showProjectError(error.message);
@@ -731,7 +834,12 @@ async function deleteProject() {
 
 act('build', 'submit', async () => {
   const view = viewRequest;
-  const { id } = await api('sessions', { project: el('project').value, branch: el('branch').value });
+  const source = el('source').value;
+  if (source === 'worktree' && !el('worktree').value) throw new Error('Choose a worktree.');
+  const payload = source === 'worktree'
+    ? { worktree: el('worktree').value, retain: el('retain').checked }
+    : { project: el('project').value, branch: el('branch').value, retain: el('retain').checked };
+  const { id } = await api('sessions', payload);
   if (view === viewRequest) await navigate(id);
   await loadHistory();
 });
@@ -751,10 +859,28 @@ act('feedback-form', 'submit', async () => {
 });
 act('retry', 'click', () => update('rebuild', {}));
 act('delete-session', 'click', deleteCurrent);
+el('session-retain').addEventListener('change', async () => {
+  if (!current) return;
+  const retain = el('session-retain').checked;
+  if (!retain && current.expires != null && current.expires <= Date.now()
+    && !confirm('This session is already past seven days and will expire now. Continue?')) {
+    el('session-retain').checked = true;
+    return;
+  }
+  const view = viewRequest;
+  try {
+    await api('sessions/' + current.id + '/retain', { retain });
+    if (view === viewRequest) await refresh(current.id, view);
+    notice(retain ? 'Session retained.' : 'Session retention removed.', true);
+  } catch (error) {
+    el('session-retain').checked = !retain;
+    notice(error.message);
+  }
+});
 el('reload-preview').addEventListener('click', () => {
   if (!frame || !current?.preview) return;
   const target = frame;
-  const source = current.preview;
+  const source = previewSource(current);
   target.src = 'about:blank';
   setTimeout(() => { if (target === frame) target.src = source; }, 50);
   notice('Preview reloaded.', true);
@@ -801,6 +927,9 @@ act('handoff', 'click', async () => {
 });
 act('fullscreen', 'click', () => el('viewport').requestFullscreen());
 el('history').addEventListener('change', () => navigate(el('history').value).catch(error => notice(error.message)));
+el('source').addEventListener('change', () => setSourceMode(el('source').value));
+el('worktree').addEventListener('change', updateBuildButton);
+el('worktree-refresh').addEventListener('click', () => loadWorktrees().catch(error => notice(error.message)));
 el('project').addEventListener('change', () => {
   updateProjectControls();
   loadBranches().catch(error => notice(error.message));
@@ -852,6 +981,7 @@ window.addEventListener('popstate', () => navigate(fromLocation(), false).catch(
 
 async function start() {
   await loadProjects();
+  setSourceMode(el('source').value);
   await loadHistory();
   if (fromLocation()) await navigate(fromLocation(), false);
   else await loadBranches();
@@ -863,7 +993,7 @@ setInterval(() => {
   el('created').textContent = formatRelative(current.created);
   const building = current.status === 'queued' || current.status === 'building';
   if (building) el('preview-state').textContent = previewMessage(current);
-  const interval = building ? 1500 : 4000;
+  const interval = current.watch ? 2000 : (building ? 1500 : 4000);
   if (polling || Date.now() - lastPoll < interval) return;
   lastPoll = Date.now();
   polling = true;

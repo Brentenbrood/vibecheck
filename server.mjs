@@ -13,6 +13,11 @@ import {
 import {
   createProjectStore, normalizeRepository, templateForRepository, validateProject,
 } from './projects.mjs';
+import { initializeSessions, previewAvailable, previewLifetime, shouldExpire } from './sessions.mjs';
+import {
+  projectForRepository, readWorktree, resolveWorktreePath, resolveWorktreeRoot, scanWorktrees,
+} from './worktrees.mjs';
+import { createWatcherManager } from './watchers.mjs';
 
 const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
 
@@ -80,25 +85,17 @@ if (token) {
 }
 const git = (args, options) => run('git', args, { ...options, env: gitEnv });
 await mkdir(data, { recursive: true });
+const worktreeRootValue = env('WORKTREE_ROOT');
+const worktreeRoot = await resolveWorktreeRoot(worktreeRootValue);
+if (worktreeRootValue && !worktreeRoot) {
+  logError('Worktree root is unavailable: ' + worktreeRootValue);
+}
 const db = new DatabaseSync(join(data, 'sessions.sqlite'));
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY, project TEXT NOT NULL, repository TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL,
-    author TEXT NOT NULL, created INTEGER NOT NULL, status TEXT NOT NULL,
-    expires INTEGER, error TEXT, pr_url TEXT, description TEXT, note TEXT NOT NULL DEFAULT ''
-  );
-  CREATE TABLE IF NOT EXISTS feedback (
-    id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id),
-    author TEXT NOT NULL, category TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
-  );
-`);
+initializeSessions(db);
 projectStore = createProjectStore({ db, baseProjects });
 projects = projectStore.snapshot();
 const sessionById = db.prepare('SELECT * FROM sessions WHERE id = ?');
 const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const previewLifetime = 7 * 24 * 60 * 60 * 1000;
 const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const mime = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -111,6 +108,11 @@ const mime = {
 };
 let active = 0;
 const branchRequests = new Map();
+const pendingWatches = new Set();
+const watchers = createWatcherManager({
+  onChange: id => requestWatchBuild(id),
+  logError: message => logError(message),
+});
 
 function branches(project) {
   if (demo) return demo.branches(project);
@@ -214,6 +216,31 @@ async function discardSessionArtifacts(id) {
     });
   }
   await rm(join(data, 'preview-' + id), { recursive: true, force: true });
+  await rm(join(data, 'preview-' + id + '.old'), { recursive: true, force: true });
+}
+
+async function requestWatchBuild(id) {
+  const session = sessionById.get(id);
+  if (!session || !session.watch || session.status === 'expired') {
+    watchers.stop(id);
+    return;
+  }
+  if (session.status === 'queued') return;
+  if (session.status === 'building') {
+    pendingWatches.add(id);
+    return;
+  }
+  const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
+  if (project?.server && !demo) {
+    await stopSidecar(id, data, { keepWorkspace: false }).catch(error => {
+      logError('Could not stop server sidecar before watched rebuild of session ' + id + ': ' + (error.message || error));
+    });
+    const current = sessionById.get(id);
+    if (!current || current.status === 'expired') return;
+  }
+  db.prepare("UPDATE sessions SET status = 'queued', error = NULL WHERE id = ?").run(id);
+  log('Watched change detected for ' + describe(session) + '.');
+  pump();
 }
 
 function pump() {
@@ -227,23 +254,50 @@ function pump() {
       logError('Failed ' + describe(session) + ': repository is no longer configured.');
       continue;
     }
+    let worktreePath;
+    if (session.source === 'worktree') {
+      worktreePath = worktreeRoot ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
+      if (!worktreePath) {
+        watchers.stop(session.id);
+        db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
+          .run('The watched worktree is no longer available.', session.id);
+        logError('Failed ' + describe(session) + ': worktree is no longer available.');
+        continue;
+      }
+    }
     db.prepare("UPDATE sessions SET status = 'building', error = NULL WHERE id = ?").run(session.id);
     active++;
     const started = Date.now();
     log('Building ' + describe(session) + '.');
-    (demo?.build ?? buildSession)({ session, project, data, git })
+    (demo?.build ?? buildSession)({ session, project, data, git, worktreePath })
       .then(async () => {
-        if (!sessionById.get(session.id)) {
+        let branch = session.branch;
+        let sha = session.sha;
+        if (session.source === 'worktree' && worktreeRoot) {
+          const info = await readWorktree(worktreeRoot, session.worktree).catch(() => null);
+          if (info) {
+            branch = info.branch || branch;
+            sha = info.sha || sha;
+          }
+        }
+        const current = sessionById.get(session.id);
+        if (!current || current.status === 'expired') {
           await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
           await rm(join(data, 'server-' + session.id), { recursive: true, force: true });
           return;
         }
-        db.prepare("UPDATE sessions SET status = 'ready', expires = ? WHERE id = ?")
-          .run(Date.now() + previewLifetime, session.id);
+        const now = Date.now();
+        db.prepare(`UPDATE sessions SET status = 'ready', expires = ?, built = ?, branch = ?, sha = ?
+          WHERE id = ? AND status != 'expired'`)
+          .run(now + previewLifetime, now, branch, sha, session.id);
+        if (session.source === 'worktree' && worktreePath) {
+          watchers.start({ id: session.id, path: worktreePath, output: project.output });
+        }
         log('Ready ' + describe(session) + ' in ' + ((Date.now() - started) / 1000).toFixed(1) + 's.');
       })
       .catch(error => {
-        if (!sessionById.get(session.id)) return;
+        const current = sessionById.get(session.id);
+        if (!current || current.status === 'expired') return;
         const message = String(error?.message || error);
         db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
           .run(message, session.id);
@@ -251,19 +305,36 @@ function pump() {
       })
       .finally(() => {
         active--;
+        if (pendingWatches.delete(session.id)) {
+          const current = sessionById.get(session.id);
+          if (current && current.watch && current.status !== 'expired') {
+            void requestWatchBuild(session.id);
+          }
+        }
         pump();
       });
   }
 }
 
+async function expireSession(session) {
+  watchers.stop(session.id);
+  if (!demo) await stopSidecar(session.id, data, { keepWorkspace: false }).catch(error => {
+    logError('Could not stop server sidecar for expired session ' + session.id + ': ' + (error.message || error));
+  });
+  const current = sessionById.get(session.id);
+  if (!current || !shouldExpire(current)) return;
+  await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+  await rm(join(data, 'preview-' + session.id + '.old'), { recursive: true, force: true });
+  db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status != 'expired'").run(session.id);
+  log('Expired ' + describe(session) + '.');
+}
+
 async function expire() {
-  for (const session of db.prepare("SELECT * FROM sessions WHERE status = 'ready' AND expires <= ?").all(Date.now())) {
-    if (!demo) await stopSidecar(session.id, data, { keepWorkspace: false }).catch(error => {
-      logError('Could not stop server sidecar for expired session ' + session.id + ': ' + (error.message || error));
-    });
-    await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
-    db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status = 'ready'").run(session.id);
-    log('Expired ' + describe(session) + '.');
+  for (const session of db.prepare(
+    `SELECT * FROM sessions WHERE built IS NOT NULL AND retain = 0 AND expires <= ?
+      AND status NOT IN ('expired', 'queued', 'building')`,
+  ).all(Date.now())) {
+    await expireSession(session);
   }
 }
 
@@ -377,12 +448,13 @@ function publicSession(session, domain) {
   return {
     ...session,
     localDemo: Boolean(demo),
-    preview: session.status === 'ready' && session.expires > Date.now()
+    preview: previewAvailable(session)
       ? scheme + authority(domain) + '/' + session.id + '/' : null,
   };
 }
 
 async function deleteSession(session) {
+  watchers.stop(session.id);
   db.prepare('DELETE FROM feedback WHERE session = ?').run(session.id);
   db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
   await discardSessionArtifacts(session.id);
@@ -410,7 +482,7 @@ async function handle(request, response) {
       return response.end();
     }
     const session = sessionById.get(resolved.id);
-    if (session?.status !== 'ready' || session.expires <= Date.now()) throw new HttpError(404, 'Preview unavailable.');
+    if (!previewAvailable(session)) throw new HttpError(404, 'Preview unavailable.');
     response.setHeader('Content-Security-Policy', "frame-ancestors " + [...dashboardOrigins].join(' ')
       + "; object-src 'none'; base-uri 'self'; form-action 'none'");
     response.setHeader('Referrer-Policy', 'same-origin');
@@ -467,8 +539,24 @@ async function handle(request, response) {
   }
   if (method === 'GET' && pathname === '/api/sessions') {
     return json(response, 200, db.prepare(`
-      SELECT id, project, branch, sha, status, created FROM sessions ORDER BY created DESC LIMIT 100
+      SELECT id, project, branch, sha, status, created, source, worktree, watch, retain, built
+      FROM sessions ORDER BY created DESC LIMIT 100
     `).all());
+  }
+  if (method === 'GET' && pathname === '/api/worktrees') {
+    if (!worktreeRoot) return json(response, 200, { configured: false, worktrees: [] });
+    const list = await scanWorktrees(worktreeRoot);
+    return json(response, 200, {
+      configured: true,
+      worktrees: list.map(info => {
+        const project = projectForRepository(projects, info.repository);
+        return {
+          id: info.id, name: info.name, branch: info.branch, sha: info.sha,
+          repository: info.repository, dirty: info.dirty, project,
+          projectName: project ? projects[project].name : null,
+        };
+      }),
+    });
   }
   const projectRoute = /^\/api\/projects\/([a-z0-9-]+)\/branches$/.exec(pathname);
   if (method === 'GET' && projectRoute && Object.hasOwn(projects, projectRoute[1])) {
@@ -502,6 +590,37 @@ async function handle(request, response) {
   }
   if (method === 'POST' && pathname === '/api/sessions') {
     const input = await readBody(request);
+    if (input.retain !== undefined && typeof input.retain !== 'boolean') {
+      throw new HttpError(400, 'Choose whether to retain the session.');
+    }
+    const retain = input.retain === true ? 1 : 0;
+    if (input.worktree !== undefined) {
+      if (input.project !== undefined || input.branch !== undefined) {
+        throw new HttpError(400, 'Choose either a branch or a worktree.');
+      }
+      if (!worktreeRoot) throw new HttpError(409, 'OpenCode worktrees are not configured.');
+      if (typeof input.worktree !== 'string') throw new HttpError(400, 'Choose a worktree.');
+      const info = await readWorktree(worktreeRoot, input.worktree);
+      if (!info) throw new HttpError(404, 'Worktree not found.');
+      const projectId = projectForRepository(projects, info.repository);
+      if (!projectId) {
+        throw new HttpError(409, 'No VibeCheck project matches '
+          + (info.repository || 'this worktree') + '. Add the project first.');
+      }
+      const existing = db.prepare(`SELECT id FROM sessions
+        WHERE source = 'worktree' AND worktree = ? AND status != 'expired'
+        ORDER BY created DESC LIMIT 1`).get(info.id);
+      if (existing) return json(response, 200, { id: existing.id, existing: true });
+      const id = randomUUID();
+      db.prepare(`INSERT INTO sessions
+        (id, project, repository, branch, sha, author, created, status, pr_url, description, source, worktree, watch, retain)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, 'worktree', ?, 1, ?)`)
+        .run(id, projectId, projects[projectId].repository, info.branch, info.sha, author, Date.now(), info.id, retain);
+      log('Queued worktree ' + info.id + ' for session ' + id + '.');
+      watchers.start({ id, path: info.path, output: projects[projectId].output });
+      pump();
+      return json(response, 201, { id });
+    }
     if (typeof input.project !== 'string' || !Object.hasOwn(projects, input.project)) throw new HttpError(404, 'Unknown project.');
     const project = projects[input.project];
     branchRequests.delete(project.remote);
@@ -509,14 +628,15 @@ async function handle(request, response) {
     if (!branch) throw new HttpError(404, 'Branch no longer exists.');
     const pr = await findPullRequest(project, branch.name);
     const id = randomUUID();
-    db.prepare(`INSERT INTO sessions (id, project, repository, branch, sha, author, created, status, pr_url, description)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
-      .run(id, input.project, project.repository, branch.name, branch.sha, author, Date.now(), pr.url ?? null, pr.description ?? null);
+    db.prepare(`INSERT INTO sessions
+      (id, project, repository, branch, sha, author, created, status, pr_url, description, retain)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
+      .run(id, input.project, project.repository, branch.name, branch.sha, author, Date.now(), pr.url ?? null, pr.description ?? null, retain);
     log('Queued ' + describe({ id, project: input.project, branch: branch.name, sha: branch.sha }) + '.');
     pump();
     return json(response, 201, { id });
   }
-  const sessionRoute = /^\/api\/sessions\/([0-9a-f-]+)(?:\/(note|feedback|rebuild|delete))?$/.exec(pathname);
+  const sessionRoute = /^\/api\/sessions\/([0-9a-f-]+)(?:\/(note|feedback|rebuild|delete|retain))?$/.exec(pathname);
   if (sessionRoute) {
     const [, id, action] = sessionRoute;
     const session = sessionById.get(id);
@@ -545,14 +665,32 @@ async function handle(request, response) {
           || !input.body.trim() || input.body.length > 4000) throw new HttpError(400, 'Choose a category and enter feedback.');
         db.prepare('INSERT INTO feedback (session, author, category, body, created) VALUES (?, ?, ?, ?, ?)')
           .run(id, author, input.category, input.body.trim(), Date.now());
+      } else if (action === 'retain') {
+        if (typeof input.retain !== 'boolean') throw new HttpError(400, 'Choose whether to retain the session.');
+        db.prepare('UPDATE sessions SET retain = ? WHERE id = ?').run(input.retain ? 1 : 0, id);
+        const updated = sessionById.get(id);
+        if (!input.retain && shouldExpire(updated)) await expireSession(updated);
+        return json(response, 200, { id, retain: input.retain });
       } else {
         if (!Object.hasOwn(projects, session.project) || projects[session.project].repository !== session.repository) {
           throw new HttpError(409, 'This repository is no longer configured for the session project.');
         }
-        if (!['expired', 'failed'].includes(session.status)) throw new HttpError(409, 'This session cannot be rebuilt right now.');
+        const watchRebuild = session.source === 'worktree' && session.watch
+          && !['queued', 'building'].includes(session.status);
+        if (!['expired', 'failed'].includes(session.status) && !watchRebuild) {
+          throw new HttpError(409, 'This session cannot be rebuilt right now.');
+        }
+        const worktreePath = watchRebuild && worktreeRoot
+          ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
+        if (watchRebuild && !worktreePath) {
+          throw new HttpError(409, 'The watched worktree is no longer available.');
+        }
         if (!demo) await stopSidecar(id, data, { keepWorkspace: false }).catch(error => {
           logError('Could not stop server sidecar before rebuilding session ' + id + ': ' + (error.message || error));
         });
+        if (worktreePath) {
+          watchers.start({ id, path: worktreePath, output: projects[session.project]?.output });
+        }
         db.prepare("UPDATE sessions SET status = 'queued', error = NULL WHERE id = ?").run(id);
         log('Requeued ' + describe(session) + '.');
         pump();
@@ -562,7 +700,7 @@ async function handle(request, response) {
   }
   if (['GET', 'HEAD'].includes(method)) {
     if (pathname === '/' || /^\/session\/[0-9a-f-]+$/.test(pathname)) return file(response, request, publicRoot, '/index.html');
-    if (['/app.js', '/theme.js', '/style.css'].includes(pathname)) return file(response, request, publicRoot, pathname);
+    if (['/app.js', '/state.mjs', '/theme.js', '/style.css'].includes(pathname)) return file(response, request, publicRoot, pathname);
   }
   throw new HttpError(404, 'Not found.');
 }
@@ -581,13 +719,31 @@ if (!demo) {
   );
   await clearSidecars(data, validServerSessions);
 }
-const interrupted = db.prepare("SELECT id FROM sessions WHERE status = 'building'").all();
+const interrupted = db.prepare("SELECT id, built FROM sessions WHERE status = 'building'").all();
 for (const session of interrupted) {
-  await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+  if (session.built == null) await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
 }
 db.exec("UPDATE sessions SET status = 'queued' WHERE status = 'building'");
 if (interrupted.length) log('Requeued ' + interrupted.length + ' interrupted build(s).');
 await expire();
+for (const session of db.prepare(
+  "SELECT * FROM sessions WHERE source = 'worktree' AND watch = 1 AND status != 'expired'",
+).all()) {
+  const path = worktreeRoot ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
+  if (!path) {
+    logError('Watched worktree unavailable for ' + describe(session) + '.');
+    continue;
+  }
+  watchers.start({ id: session.id, path, output: projects[session.project]?.output });
+}
+process.once('SIGTERM', () => {
+  watchers.stopAll();
+  process.exit(0);
+});
+process.once('SIGINT', () => {
+  watchers.stopAll();
+  process.exit(0);
+});
 async function expirePeriodically() {
   try {
     await expire();
@@ -612,7 +768,7 @@ async function handleUpgrade(request, socket, head) {
   const resolved = previewRequest(url, request);
   if (!resolved) return socket.destroy();
   const session = sessionById.get(resolved.id);
-  if (session?.status !== 'ready' || session.expires <= Date.now()) return socket.destroy();
+  if (!previewAvailable(session)) return socket.destroy();
   const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
   if (!project?.server || project.repository !== session.repository
     || !matchesSidecarPath(project.server, resolved.path)) {

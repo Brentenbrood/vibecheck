@@ -29,17 +29,41 @@
             <select id="history"><option value="">Select a session</option></select>
           </label>
           <form id="build" class="build-form">
-            <div class="field">
-              <div class="field-head">
-                <label for="project">Project</label>
-                <div class="field-actions">
-                  <button id="project-add" type="button" class="chip">Add</button>
-                  <button id="project-edit" type="button" class="chip" disabled>Edit</button>
+            <label class="field">Source
+              <select id="source">
+                <option value="git">GitHub branch</option>
+                <option value="worktree">OpenCode worktree</option>
+              </select>
+            </label>
+            <div id="git-source">
+              <div class="field">
+                <div class="field-head">
+                  <label for="project">Project</label>
+                  <div class="field-actions">
+                    <button id="project-add" type="button" class="chip">Add</button>
+                    <button id="project-edit" type="button" class="chip" disabled>Edit</button>
+                  </div>
                 </div>
+                <select id="project" required></select>
               </div>
-              <select id="project" required></select>
+              <label class="field">Branch<select id="branch" required></select></label>
             </div>
-            <label class="field">Branch<select id="branch" required></select></label>
+            <div id="worktree-source" hidden>
+              <div class="field">
+                <div class="field-head">
+                  <label for="worktree">Worktree</label>
+                  <div class="field-actions">
+                    <button id="worktree-refresh" type="button" class="chip">Refresh</button>
+                  </div>
+                </div>
+                <select id="worktree"></select>
+              </div>
+              <p id="worktree-hint" class="field-hint"></p>
+            </div>
+            <label class="checkbox-field">
+              <input id="retain" type="checkbox">
+              Keep preview after 7 days
+            </label>
             <button id="build-button" type="submit" class="btn btn-primary">Build preview</button>
           </form>
           <p id="notice" role="status"></p>
@@ -55,6 +79,11 @@
                 <span id="created" class="timestamp"></span>
               </div>
               <p id="metadata" class="metadata"></p>
+              <p id="watch-info" class="metadata" hidden></p>
+              <label class="checkbox-field">
+                <input id="session-retain" type="checkbox">
+                Keep preview after 7 days
+              </label>
             </div>
             <div class="session-actions">
               <button id="share" type="button" class="btn">Copy link</button>
