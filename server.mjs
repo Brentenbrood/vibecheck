@@ -13,10 +13,11 @@ import {
 import {
   createProjectStore, normalizeRepository, templateForRepository, validateProject,
 } from './projects.mjs';
-import { initializeSessions, previewAvailable, previewLifetime } from './sessions.mjs';
+import { initializeSessions, previewAvailable, previewLifetime, shouldExpire } from './sessions.mjs';
 import {
   projectForRepository, readWorktree, resolveWorktreePath, resolveWorktreeRoot, scanWorktrees,
 } from './worktrees.mjs';
+import { createWatcherManager } from './watchers.mjs';
 
 const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
 
@@ -107,6 +108,11 @@ const mime = {
 };
 let active = 0;
 const branchRequests = new Map();
+const pendingWatches = new Set();
+const watchers = createWatcherManager({
+  onChange: id => requestWatchBuild(id),
+  logError: message => logError(message),
+});
 
 function branches(project) {
   if (demo) return demo.branches(project);
@@ -210,6 +216,30 @@ async function discardSessionArtifacts(id) {
     });
   }
   await rm(join(data, 'preview-' + id), { recursive: true, force: true });
+  await rm(join(data, 'preview-' + id + '.old'), { recursive: true, force: true });
+}
+
+async function requestWatchBuild(id) {
+  const session = sessionById.get(id);
+  if (!session || !session.watch || session.status === 'expired') {
+    watchers.stop(id);
+    return;
+  }
+  if (session.status === 'queued' || session.status === 'building') {
+    pendingWatches.add(id);
+    return;
+  }
+  const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
+  if (project?.server && !demo) {
+    await stopSidecar(id, data, { keepWorkspace: false }).catch(error => {
+      logError('Could not stop server sidecar before watched rebuild of session ' + id + ': ' + (error.message || error));
+    });
+    const current = sessionById.get(id);
+    if (!current || current.status === 'expired') return;
+  }
+  db.prepare("UPDATE sessions SET status = 'queued', error = NULL WHERE id = ?").run(id);
+  log('Watched change detected for ' + describe(session) + '.');
+  pump();
 }
 
 function pump() {
@@ -227,6 +257,7 @@ function pump() {
     if (session.source === 'worktree') {
       worktreePath = worktreeRoot ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
       if (!worktreePath) {
+        watchers.stop(session.id);
         db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
           .run('The watched worktree is no longer available.', session.id);
         logError('Failed ' + describe(session) + ': worktree is no longer available.');
@@ -257,6 +288,9 @@ function pump() {
         }
         db.prepare("UPDATE sessions SET status = 'ready', expires = ?, built = ?, branch = ?, sha = ? WHERE id = ?")
           .run(now + previewLifetime, now, branch, sha, session.id);
+        if (session.source === 'worktree' && worktreePath) {
+          watchers.start({ id: session.id, path: worktreePath, output: project.output });
+        }
         log('Ready ' + describe(session) + ' in ' + ((Date.now() - started) / 1000).toFixed(1) + 's.');
       })
       .catch(error => {
@@ -269,21 +303,35 @@ function pump() {
       })
       .finally(() => {
         active--;
+        if (pendingWatches.delete(session.id)) {
+          const current = sessionById.get(session.id);
+          if (current && current.watch && current.status !== 'expired') {
+            db.prepare("UPDATE sessions SET status = 'queued' WHERE id = ?").run(session.id);
+          }
+        }
         pump();
       });
   }
+}
+
+async function expireSession(session) {
+  watchers.stop(session.id);
+  if (!demo) await stopSidecar(session.id, data, { keepWorkspace: false }).catch(error => {
+    logError('Could not stop server sidecar for expired session ' + session.id + ': ' + (error.message || error));
+  });
+  const current = sessionById.get(session.id);
+  if (!current || !shouldExpire(current)) return;
+  await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+  await rm(join(data, 'preview-' + session.id + '.old'), { recursive: true, force: true });
+  db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status != 'expired'").run(session.id);
+  log('Expired ' + describe(session) + '.');
 }
 
 async function expire() {
   for (const session of db.prepare(
     'SELECT * FROM sessions WHERE built IS NOT NULL AND retain = 0 AND expires <= ?',
   ).all(Date.now())) {
-    if (!demo) await stopSidecar(session.id, data, { keepWorkspace: false }).catch(error => {
-      logError('Could not stop server sidecar for expired session ' + session.id + ': ' + (error.message || error));
-    });
-    await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
-    db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status != 'expired'").run(session.id);
-    log('Expired ' + describe(session) + '.');
+    await expireSession(session);
   }
 }
 
@@ -403,6 +451,7 @@ function publicSession(session, domain) {
 }
 
 async function deleteSession(session) {
+  watchers.stop(session.id);
   db.prepare('DELETE FROM feedback WHERE session = ?').run(session.id);
   db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
   await discardSessionArtifacts(session.id);
@@ -565,6 +614,7 @@ async function handle(request, response) {
         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, 'worktree', ?, 1, ?)`)
         .run(id, projectId, info.repository, info.branch, info.sha, author, Date.now(), info.id, retain);
       log('Queued worktree ' + info.id + ' for session ' + id + '.');
+      watchers.start({ id, path: info.path, output: projects[projectId].output });
       pump();
       return json(response, 201, { id });
     }
@@ -583,7 +633,7 @@ async function handle(request, response) {
     pump();
     return json(response, 201, { id });
   }
-  const sessionRoute = /^\/api\/sessions\/([0-9a-f-]+)(?:\/(note|feedback|rebuild|delete))?$/.exec(pathname);
+  const sessionRoute = /^\/api\/sessions\/([0-9a-f-]+)(?:\/(note|feedback|rebuild|delete|retain))?$/.exec(pathname);
   if (sessionRoute) {
     const [, id, action] = sessionRoute;
     const session = sessionById.get(id);
@@ -612,14 +662,32 @@ async function handle(request, response) {
           || !input.body.trim() || input.body.length > 4000) throw new HttpError(400, 'Choose a category and enter feedback.');
         db.prepare('INSERT INTO feedback (session, author, category, body, created) VALUES (?, ?, ?, ?, ?)')
           .run(id, author, input.category, input.body.trim(), Date.now());
+      } else if (action === 'retain') {
+        if (typeof input.retain !== 'boolean') throw new HttpError(400, 'Choose whether to retain the session.');
+        db.prepare('UPDATE sessions SET retain = ? WHERE id = ?').run(input.retain ? 1 : 0, id);
+        const updated = sessionById.get(id);
+        if (!input.retain && shouldExpire(updated)) await expireSession(updated);
+        return json(response, 200, { id, retain: input.retain });
       } else {
         if (!Object.hasOwn(projects, session.project) || projects[session.project].repository !== session.repository) {
           throw new HttpError(409, 'This repository is no longer configured for the session project.');
         }
-        if (!['expired', 'failed'].includes(session.status)) throw new HttpError(409, 'This session cannot be rebuilt right now.');
+        const watchRebuild = session.source === 'worktree' && session.watch
+          && !['queued', 'building'].includes(session.status);
+        if (!['expired', 'failed'].includes(session.status) && !watchRebuild) {
+          throw new HttpError(409, 'This session cannot be rebuilt right now.');
+        }
+        const worktreePath = watchRebuild && worktreeRoot
+          ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
+        if (watchRebuild && !worktreePath) {
+          throw new HttpError(409, 'The watched worktree is no longer available.');
+        }
         if (!demo) await stopSidecar(id, data, { keepWorkspace: false }).catch(error => {
           logError('Could not stop server sidecar before rebuilding session ' + id + ': ' + (error.message || error));
         });
+        if (worktreePath) {
+          watchers.start({ id, path: worktreePath, output: projects[session.project]?.output });
+        }
         db.prepare("UPDATE sessions SET status = 'queued', error = NULL WHERE id = ?").run(id);
         log('Requeued ' + describe(session) + '.');
         pump();
@@ -655,6 +723,24 @@ for (const session of interrupted) {
 db.exec("UPDATE sessions SET status = 'queued' WHERE status = 'building'");
 if (interrupted.length) log('Requeued ' + interrupted.length + ' interrupted build(s).');
 await expire();
+for (const session of db.prepare(
+  "SELECT * FROM sessions WHERE source = 'worktree' AND watch = 1 AND status != 'expired'",
+).all()) {
+  const path = worktreeRoot ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
+  if (!path) {
+    logError('Watched worktree unavailable for ' + describe(session) + '.');
+    continue;
+  }
+  watchers.start({ id: session.id, path, output: projects[session.project]?.output });
+}
+process.once('SIGTERM', () => {
+  watchers.stopAll();
+  process.exit(0);
+});
+process.once('SIGINT', () => {
+  watchers.stopAll();
+  process.exit(0);
+});
 async function expirePeriodically() {
   try {
     await expire();
