@@ -13,6 +13,7 @@ import {
 import {
   createProjectStore, normalizeRepository, templateForRepository, validateProject,
 } from './projects.mjs';
+import { initializeSessions, previewAvailable, previewLifetime } from './sessions.mjs';
 
 const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
 
@@ -81,24 +82,11 @@ if (token) {
 const git = (args, options) => run('git', args, { ...options, env: gitEnv });
 await mkdir(data, { recursive: true });
 const db = new DatabaseSync(join(data, 'sessions.sqlite'));
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY, project TEXT NOT NULL, repository TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL,
-    author TEXT NOT NULL, created INTEGER NOT NULL, status TEXT NOT NULL,
-    expires INTEGER, error TEXT, pr_url TEXT, description TEXT, note TEXT NOT NULL DEFAULT ''
-  );
-  CREATE TABLE IF NOT EXISTS feedback (
-    id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id),
-    author TEXT NOT NULL, category TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
-  );
-`);
+initializeSessions(db);
 projectStore = createProjectStore({ db, baseProjects });
 projects = projectStore.snapshot();
 const sessionById = db.prepare('SELECT * FROM sessions WHERE id = ?');
 const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const previewLifetime = 7 * 24 * 60 * 60 * 1000;
 const publicRoot = fileURLToPath(new URL('./public/', import.meta.url));
 const mime = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -257,12 +245,14 @@ function pump() {
 }
 
 async function expire() {
-  for (const session of db.prepare("SELECT * FROM sessions WHERE status = 'ready' AND expires <= ?").all(Date.now())) {
+  for (const session of db.prepare(
+    'SELECT * FROM sessions WHERE built IS NOT NULL AND retain = 0 AND expires <= ?',
+  ).all(Date.now())) {
     if (!demo) await stopSidecar(session.id, data, { keepWorkspace: false }).catch(error => {
       logError('Could not stop server sidecar for expired session ' + session.id + ': ' + (error.message || error));
     });
     await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
-    db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status = 'ready'").run(session.id);
+    db.prepare("UPDATE sessions SET status = 'expired' WHERE id = ? AND status != 'expired'").run(session.id);
     log('Expired ' + describe(session) + '.');
   }
 }
@@ -377,7 +367,7 @@ function publicSession(session, domain) {
   return {
     ...session,
     localDemo: Boolean(demo),
-    preview: session.status === 'ready' && session.expires > Date.now()
+    preview: previewAvailable(session)
       ? scheme + authority(domain) + '/' + session.id + '/' : null,
   };
 }
@@ -410,7 +400,7 @@ async function handle(request, response) {
       return response.end();
     }
     const session = sessionById.get(resolved.id);
-    if (session?.status !== 'ready' || session.expires <= Date.now()) throw new HttpError(404, 'Preview unavailable.');
+    if (!previewAvailable(session)) throw new HttpError(404, 'Preview unavailable.');
     response.setHeader('Content-Security-Policy', "frame-ancestors " + [...dashboardOrigins].join(' ')
       + "; object-src 'none'; base-uri 'self'; form-action 'none'");
     response.setHeader('Referrer-Policy', 'same-origin');
@@ -581,9 +571,9 @@ if (!demo) {
   );
   await clearSidecars(data, validServerSessions);
 }
-const interrupted = db.prepare("SELECT id FROM sessions WHERE status = 'building'").all();
+const interrupted = db.prepare("SELECT id, built FROM sessions WHERE status = 'building'").all();
 for (const session of interrupted) {
-  await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+  if (session.built == null) await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
 }
 db.exec("UPDATE sessions SET status = 'queued' WHERE status = 'building'");
 if (interrupted.length) log('Requeued ' + interrupted.length + ' interrupted build(s).');
@@ -612,7 +602,7 @@ async function handleUpgrade(request, socket, head) {
   const resolved = previewRequest(url, request);
   if (!resolved) return socket.destroy();
   const session = sessionById.get(resolved.id);
-  if (session?.status !== 'ready' || session.expires <= Date.now()) return socket.destroy();
+  if (!previewAvailable(session)) return socket.destroy();
   const project = Object.hasOwn(projects, session.project) ? projects[session.project] : null;
   if (!project?.server || project.repository !== session.repository
     || !matchesSidecarPath(project.server, resolved.path)) {
