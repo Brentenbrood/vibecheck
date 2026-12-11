@@ -31,6 +31,7 @@ let editingProject;
 let repositorySearchRequest = 0;
 let repositoryTemplateRequest = 0;
 let repositorySearchTimer;
+let worktreesLoaded = false;
 
 function notice(message, clear = false) {
   clearTimeout(noticeTimer);
@@ -218,7 +219,8 @@ function renderDescription(markdown) {
 async function loadBranches(selected) {
   const request = ++branchRequest;
   const project = el('project').value;
-  el('build-button').disabled = true;
+  const gitMode = el('source').value !== 'worktree';
+  if (gitMode) el('build-button').disabled = true;
   if (!project || !projects.has(project)) {
     el('branch').replaceChildren(new Option('Select a project', ''));
     return;
@@ -234,7 +236,9 @@ async function loadBranches(selected) {
     el('branch').replaceChildren(new Option('Branches unavailable', ''));
     notice(error.message);
   } finally {
-    if (request === branchRequest) el('build-button').disabled = false;
+    if (request === branchRequest) {
+      el('build-button').disabled = gitMode ? false : !el('worktree').value;
+    }
   }
 }
 
@@ -253,11 +257,74 @@ async function loadProjects(selected) {
   updateProjectControls();
 }
 
+function updateBuildButton() {
+  if (el('source').value === 'worktree') {
+    el('build-button').disabled = !el('worktree').value;
+  }
+}
+
+async function loadWorktrees() {
+  worktreesLoaded = true;
+  el('worktree').replaceChildren(new Option('Loading worktrees…', ''));
+  try {
+    const result = await api('worktrees');
+    if (!result.configured) {
+      el('worktree').replaceChildren(new Option('Worktree access is not configured', ''));
+      el('worktree-hint').textContent = 'Set VIBECHECK_WORKTREE_ROOT and mount the OpenCode worktree root.';
+      return;
+    }
+    if (!result.worktrees.length) {
+      el('worktree').replaceChildren(new Option('No OpenCode worktrees found', ''));
+      el('worktree-hint').textContent = 'No worktrees were found under the configured root.';
+      return;
+    }
+    const options = [new Option('Select a worktree', '')];
+    let unmatched = 0;
+    let dirty = 0;
+    for (const worktree of result.worktrees) {
+      const option = new Option(
+        worktree.name + ' · ' + (worktree.branch || 'unknown') + ' · '
+          + (worktree.projectName || worktree.repository || 'no matching project')
+          + (worktree.dirty ? ' (uncommitted changes)' : ''),
+        worktree.id,
+      );
+      option.disabled = !worktree.project;
+      if (!worktree.project) unmatched++;
+      if (worktree.dirty) dirty++;
+      options.push(option);
+    }
+    el('worktree').replaceChildren(...options);
+    el('worktree-hint').textContent = unmatched
+      ? 'Add a matching project before watching ' + unmatched + ' unmatched worktree(s).'
+      : dirty ? 'Uncommitted changes in a worktree are deployed automatically.' : '';
+    updateBuildButton();
+  } catch (error) {
+    el('worktree').replaceChildren(new Option('Worktrees unavailable', ''));
+    el('worktree-hint').textContent = error.message;
+  }
+}
+
+function setSourceMode(mode) {
+  el('source').value = mode;
+  el('git-source').hidden = mode !== 'git';
+  el('worktree-source').hidden = mode !== 'worktree';
+  el('build-button').textContent = mode === 'worktree' ? 'Watch worktree' : 'Build preview';
+  if (mode === 'worktree') {
+    el('build-button').disabled = !el('worktree').value;
+    if (!worktreesLoaded) loadWorktrees().catch(error => notice(error.message));
+  } else {
+    el('build-button').disabled = false;
+  }
+}
+
 async function loadHistory() {
   const sessions = await api('sessions');
-  el('history').replaceChildren(new Option('Select a session', ''), ...sessions.map(session => new Option(
-    projectName(session.project) + ' / ' + session.branch + ' / ' + session.sha.slice(0, 8), session.id,
-  )));
+  el('history').replaceChildren(new Option('Select a session', ''), ...sessions.map(session => {
+    const label = session.source === 'worktree'
+      ? projectName(session.project) + ' / ' + (session.worktree || 'worktree') + ' / watch'
+      : projectName(session.project) + ' / ' + session.branch + ' / ' + session.sha.slice(0, 8);
+    return new Option(label, session.id);
+  }));
   el('history').value = current?.id || '';
 }
 
@@ -731,7 +798,12 @@ async function deleteProject() {
 
 act('build', 'submit', async () => {
   const view = viewRequest;
-  const { id } = await api('sessions', { project: el('project').value, branch: el('branch').value });
+  const source = el('source').value;
+  if (source === 'worktree' && !el('worktree').value) throw new Error('Choose a worktree.');
+  const payload = source === 'worktree'
+    ? { worktree: el('worktree').value, retain: el('retain').checked }
+    : { project: el('project').value, branch: el('branch').value, retain: el('retain').checked };
+  const { id } = await api('sessions', payload);
   if (view === viewRequest) await navigate(id);
   await loadHistory();
 });
@@ -801,6 +873,9 @@ act('handoff', 'click', async () => {
 });
 act('fullscreen', 'click', () => el('viewport').requestFullscreen());
 el('history').addEventListener('change', () => navigate(el('history').value).catch(error => notice(error.message)));
+el('source').addEventListener('change', () => setSourceMode(el('source').value));
+el('worktree').addEventListener('change', updateBuildButton);
+el('worktree-refresh').addEventListener('click', () => loadWorktrees().catch(error => notice(error.message)));
 el('project').addEventListener('change', () => {
   updateProjectControls();
   loadBranches().catch(error => notice(error.message));
