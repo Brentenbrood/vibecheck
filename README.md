@@ -223,7 +223,7 @@ projects.mjs       Project validation, templates, SQLite overlay
 builds.mjs         Git fetch + container build + static publish
 sidecars.mjs       Sidecar lifecycle + HTTP/upgrade proxy
 sidecar-relay.mjs  Trusted Unix-socket-to-TCP relay for sidecars
-public/            Dashboard (index.html, style.css, app.js)
+public/            Dashboard (index.html, style.css, app.js, state.mjs)
 demo.mjs           Demo launcher
 demo-fixtures.mjs  Demo projects/branches/builds
 demo-preview/      Sample game served by the demo
@@ -232,6 +232,7 @@ worktrees.test.mjs Worktree discovery/path tests
 workspace.test.mjs Worktree sync tests
 watchers.test.mjs  Watcher debounce/filter tests
 builds.test.mjs    Workspace preparation/publish tests
+ui-state.test.mjs  Dashboard control-state tests
 projects.test.mjs  Project normalization/store tests
 Dockerfile         Production image
 docker-entrypoint.sh

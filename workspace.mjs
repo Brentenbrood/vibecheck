@@ -1,5 +1,5 @@
 import { copyFile, lstat, mkdir, readdir, readlink, rm, symlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 const DEFAULT_MAX_FILES = 20_000;
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
@@ -43,9 +43,12 @@ export async function syncWorktree(source, destination, {
         if (files > maxFiles) throw new Error('Worktree has too many files.');
         bytes += info.size;
         if (bytes > maxBytes) throw new Error('Worktree source exceeds ' + maxBytes + ' bytes.');
+        if (targetInfo && !targetInfo.isFile()) {
+          await rm(targetPath, { recursive: true, force: true });
+        }
         await copyFile(sourcePath, targetPath);
       } else {
-        throw new Error('Unsupported file in worktree: ' + sourcePath);
+        throw new Error('Unsupported file in worktree: ' + (relative(source, sourcePath) || sourcePath));
       }
     }
   }

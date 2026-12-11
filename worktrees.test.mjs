@@ -53,6 +53,8 @@ test('rejects traversal, absolute paths, and symlink escapes', async () => {
     assert.equal(resolveWorktreePath(root, '/etc'), null);
     await symlink(repo, join(root, 'escape'));
     assert.equal(resolveWorktreePath(root, 'escape'), null);
+    await mkdir(join(root, 'hash', 'clever-lagoon', 'src'));
+    assert.equal(resolveWorktreePath(root, 'hash/clever-lagoon/src'), null);
     assert.equal(await readWorktree(root, 'missing'), null);
   } finally {
     await rm(base, { recursive: true, force: true });
@@ -65,6 +67,7 @@ test('resolves the configured root and matches a unique project', async () => {
     assert.equal(await resolveWorktreeRoot(root), root);
     assert.equal(await resolveWorktreeRoot(join(base, 'missing')), null);
     assert.equal(projectForRepository({ one: { repository: 'acme/widget' } }, 'acme/widget'), 'one');
+    assert.equal(projectForRepository({ one: { repository: 'Acme/Widget' } }, 'acme/widget'), 'one');
     assert.equal(projectForRepository({
       one: { repository: 'acme/widget' }, two: { repository: 'acme/widget' },
     }, 'acme/widget'), null);

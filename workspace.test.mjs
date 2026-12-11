@@ -47,3 +47,19 @@ test('enforces file limits', async () => {
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test('replaces a destination directory when the source becomes a file', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'vibecheck-sync-type-'));
+  const source = join(base, 'source');
+  const destination = join(base, 'destination');
+  try {
+    await mkdir(source);
+    await mkdir(join(destination, 'a.txt'), { recursive: true });
+    await writeFile(join(destination, 'a.txt', 'old.js'), 'old');
+    await writeFile(join(source, 'a.txt'), 'new');
+    await syncWorktree(source, destination);
+    assert.equal(await readFile(join(destination, 'a.txt'), 'utf8'), 'new');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});

@@ -33,10 +33,12 @@ export function initializeSessions(db) {
 }
 
 export function previewAvailable(session, now = Date.now()) {
-  return session.built != null && session.status !== 'expired'
+  return Boolean(session) && session.built != null && session.status !== 'expired'
     && (Boolean(session.retain) || session.expires > now);
 }
 
 export function shouldExpire(session, now = Date.now()) {
-  return session.built != null && session.expires != null && !session.retain && session.expires <= now;
+  return Boolean(session) && session.built != null && session.expires != null
+    && !['expired', 'queued', 'building'].includes(session.status)
+    && !session.retain && session.expires <= now;
 }

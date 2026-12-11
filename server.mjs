@@ -225,7 +225,8 @@ async function requestWatchBuild(id) {
     watchers.stop(id);
     return;
   }
-  if (session.status === 'queued' || session.status === 'building') {
+  if (session.status === 'queued') return;
+  if (session.status === 'building') {
     pendingWatches.add(id);
     return;
   }
@@ -270,13 +271,6 @@ function pump() {
     log('Building ' + describe(session) + '.');
     (demo?.build ?? buildSession)({ session, project, data, git, worktreePath })
       .then(async () => {
-        const current = sessionById.get(session.id);
-        if (!current || current.status === 'expired') {
-          await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
-          await rm(join(data, 'server-' + session.id), { recursive: true, force: true });
-          return;
-        }
-        const now = Date.now();
         let branch = session.branch;
         let sha = session.sha;
         if (session.source === 'worktree' && worktreeRoot) {
@@ -286,7 +280,15 @@ function pump() {
             sha = info.sha || sha;
           }
         }
-        db.prepare("UPDATE sessions SET status = 'ready', expires = ?, built = ?, branch = ?, sha = ? WHERE id = ?")
+        const current = sessionById.get(session.id);
+        if (!current || current.status === 'expired') {
+          await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
+          await rm(join(data, 'server-' + session.id), { recursive: true, force: true });
+          return;
+        }
+        const now = Date.now();
+        db.prepare(`UPDATE sessions SET status = 'ready', expires = ?, built = ?, branch = ?, sha = ?
+          WHERE id = ? AND status != 'expired'`)
           .run(now + previewLifetime, now, branch, sha, session.id);
         if (session.source === 'worktree' && worktreePath) {
           watchers.start({ id: session.id, path: worktreePath, output: project.output });
@@ -306,7 +308,7 @@ function pump() {
         if (pendingWatches.delete(session.id)) {
           const current = sessionById.get(session.id);
           if (current && current.watch && current.status !== 'expired') {
-            db.prepare("UPDATE sessions SET status = 'queued' WHERE id = ?").run(session.id);
+            void requestWatchBuild(session.id);
           }
         }
         pump();
@@ -329,7 +331,8 @@ async function expireSession(session) {
 
 async function expire() {
   for (const session of db.prepare(
-    'SELECT * FROM sessions WHERE built IS NOT NULL AND retain = 0 AND expires <= ?',
+    `SELECT * FROM sessions WHERE built IS NOT NULL AND retain = 0 AND expires <= ?
+      AND status NOT IN ('expired', 'queued', 'building')`,
   ).all(Date.now())) {
     await expireSession(session);
   }
@@ -612,7 +615,7 @@ async function handle(request, response) {
       db.prepare(`INSERT INTO sessions
         (id, project, repository, branch, sha, author, created, status, pr_url, description, source, worktree, watch, retain)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, 'worktree', ?, 1, ?)`)
-        .run(id, projectId, info.repository, info.branch, info.sha, author, Date.now(), info.id, retain);
+        .run(id, projectId, projects[projectId].repository, info.branch, info.sha, author, Date.now(), info.id, retain);
       log('Queued worktree ' + info.id + ' for session ' + id + '.');
       watchers.start({ id, path: info.path, output: projects[projectId].output });
       pump();
@@ -697,7 +700,7 @@ async function handle(request, response) {
   }
   if (['GET', 'HEAD'].includes(method)) {
     if (pathname === '/' || /^\/session\/[0-9a-f-]+$/.test(pathname)) return file(response, request, publicRoot, '/index.html');
-    if (['/app.js', '/theme.js', '/style.css'].includes(pathname)) return file(response, request, publicRoot, pathname);
+    if (['/app.js', '/state.mjs', '/theme.js', '/style.css'].includes(pathname)) return file(response, request, publicRoot, pathname);
   }
   throw new HttpError(404, 'Not found.');
 }

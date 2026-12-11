@@ -51,3 +51,19 @@ test('expiry ignores retained, unbuilt, and unexpired sessions', () => {
   assert.equal(shouldExpire({ ...base, built: null }, now), false);
   assert.equal(shouldExpire({ ...base, expires: 11_000 }, now), false);
 });
+
+test('nullish and inactive sessions are neither previewable nor expirable', () => {
+  const now = 10_000;
+  assert.equal(previewAvailable(undefined, now), false);
+  assert.equal(previewAvailable(null, now), false);
+  assert.equal(shouldExpire(undefined, now), false);
+  assert.equal(shouldExpire(null, now), false);
+
+  const base = { built: 1, expires: 9_000, retain: 0 };
+  for (const status of ['expired', 'queued', 'building']) {
+    assert.equal(shouldExpire({ ...base, status }, now), false);
+  }
+  assert.equal(previewAvailable({ status: 'expired', built: 1, expires: 9_000, retain: 1 }, now), false);
+  assert.equal(previewAvailable({ status: 'queued', built: 1, expires: 11_000, retain: 0 }, now), true);
+  assert.equal(previewAvailable({ status: 'building', built: 1, expires: 11_000, retain: 0 }, now), true);
+});

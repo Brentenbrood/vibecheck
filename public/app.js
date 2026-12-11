@@ -1,3 +1,5 @@
+import { manualRebuildVisible, sourceModeState } from './state.mjs';
+
 const el = id => document.getElementById(id);
 let projects = new Map();
 let current;
@@ -305,11 +307,18 @@ async function loadWorktrees() {
 }
 
 function setSourceMode(mode) {
+  const state = sourceModeState(mode);
   el('source').value = mode;
   el('git-source').hidden = mode !== 'git';
-  el('worktree-source').hidden = mode !== 'worktree';
-  el('build-button').textContent = mode === 'worktree' ? 'Watch worktree' : 'Build preview';
-  if (mode === 'worktree') {
+  el('worktree-source').hidden = mode === 'git';
+  el('project').disabled = state.projectDisabled;
+  el('branch').disabled = state.branchDisabled;
+  el('worktree').disabled = state.worktreeDisabled;
+  el('project').required = state.projectRequired;
+  el('branch').required = state.branchRequired;
+  el('worktree').required = state.worktreeRequired;
+  el('build-button').textContent = state.buttonLabel;
+  if (mode !== 'git') {
     el('build-button').disabled = !el('worktree').value;
     if (!worktreesLoaded) loadWorktrees().catch(error => notice(error.message));
   } else {
@@ -336,9 +345,7 @@ function previewMessage(session) {
     case 'building': return watched
       ? 'Building the watched worktree… ' + elapsed + 's'
       : 'Building the pinned commit… ' + elapsed + 's';
-    case 'failed': return session.built
-      ? 'Latest build failed. Showing the last successful preview.'
-      : 'Build failed. Review the error log below, then rebuild.';
+    case 'failed': return 'Build failed. Review the error log below, then rebuild.';
     case 'expired': return 'Preview expired. Rebuild this commit to run it again.';
     default: return 'Preview unavailable. Rebuild this commit to run it again.';
   }
@@ -356,7 +363,7 @@ function renderPreview(session) {
   el('open').hidden = !hasPreview;
   el('reload-preview').hidden = !hasPreview;
   el('fullscreen').hidden = !hasPreview || !document.fullscreenEnabled;
-  el('retry').hidden = !['expired', 'failed'].includes(session.status);
+  el('retry').hidden = !manualRebuildVisible(session);
   el('download-error').hidden = !session.error;
   el('error').hidden = !session.error;
   el('error').textContent = session.error || '';
@@ -445,7 +452,7 @@ function resetWorkspace() {
   frame = null;
   el('session').hidden = true;
   el('sidebar-empty').hidden = false;
-  el('build-button').textContent = 'Build preview';
+  el('build-button').textContent = sourceModeState(el('source').value).buttonLabel;
   el('toolbar-title').textContent = 'No session selected';
   el('toolbar-sub').textContent = '';
   el('empty-state').hidden = false;
@@ -751,6 +758,8 @@ async function afterProjectChange(id) {
   await loadHistory();
   if (current?.project === id) await refresh(current.id, viewRequest).catch(() => {});
   await loadBranches();
+  worktreesLoaded = false;
+  if (el('source').value === 'worktree') await loadWorktrees();
 }
 
 async function saveProject(event) {
@@ -812,6 +821,8 @@ async function deleteProject() {
     await loadHistory();
     if (current?.project === id) await refresh(current.id, viewRequest).catch(() => {});
     await loadBranches();
+    worktreesLoaded = false;
+    if (el('source').value === 'worktree') await loadWorktrees();
     notice('Project deleted.', true);
   } catch (error) {
     if (el('project-dialog').open) showProjectError(error.message);
@@ -869,7 +880,7 @@ el('session-retain').addEventListener('change', async () => {
 el('reload-preview').addEventListener('click', () => {
   if (!frame || !current?.preview) return;
   const target = frame;
-  const source = current.preview;
+  const source = previewSource(current);
   target.src = 'about:blank';
   setTimeout(() => { if (target === frame) target.src = source; }, 50);
   notice('Preview reloaded.', true);
@@ -970,6 +981,7 @@ window.addEventListener('popstate', () => navigate(fromLocation(), false).catch(
 
 async function start() {
   await loadProjects();
+  setSourceMode(el('source').value);
   await loadHistory();
   if (fromLocation()) await navigate(fromLocation(), false);
   else await loadBranches();

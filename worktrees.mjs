@@ -1,5 +1,5 @@
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
-import { realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync, lstatSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { run } from './builds.mjs';
 import { normalizeRepository } from './projects.mjs';
@@ -32,7 +32,9 @@ export function resolveWorktreePath(root, id) {
     const rootReal = realpathSync(root);
     const real = realpathSync(join(rootReal, ...normalized.split('/')));
     if (!real.startsWith(rootReal + sep)) return null;
-    return statSync(real).isDirectory() ? real : null;
+    if (!statSync(real).isDirectory()) return null;
+    lstatSync(join(real, '.git'));
+    return real;
   } catch {
     return null;
   }
@@ -40,7 +42,11 @@ export function resolveWorktreePath(root, id) {
 
 async function git(path, args) {
   try {
-    return await run('git', ['-C', path, ...args], { timeout: 5000, limit: 64_000 });
+    return await run('git', ['-C', path, ...args], {
+      timeout: 5000,
+      limit: 64_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
   } catch {
     return '';
   }
@@ -75,7 +81,7 @@ export async function scanWorktrees(root) {
   const results = [];
 
   async function walk(directory, depth) {
-    if (depth > MAX_DEPTH || results.length >= MAX_RESULTS) return;
+    if (depth >= MAX_DEPTH || results.length >= MAX_RESULTS) return;
     let entries;
     try {
       entries = await readdir(directory, { withFileTypes: true });
@@ -102,6 +108,7 @@ export async function scanWorktrees(root) {
 
 export function projectForRepository(projects, repository) {
   if (!repository) return null;
-  const matches = Object.entries(projects).filter(([, project]) => project.repository === repository);
+  const matches = Object.entries(projects).filter(([, project]) =>
+    project.repository.toLowerCase() === repository.toLowerCase());
   return matches.length === 1 ? matches[0][0] : null;
 }
