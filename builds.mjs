@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { syncWorktree } from './workspace.mjs';
 
 const stamp = () => new Date().toISOString();
 export const log = (...parts) => console.log('[' + stamp() + ']', ...parts);
@@ -75,6 +76,7 @@ export async function stopBuildContainer(sessionId, data) {
     for (const prefix of ['work-', 'staging-', 'server-']) {
       await rm(join(data, prefix + sessionId), { recursive: true, force: true }).catch(() => {});
     }
+    await rm(join(data, 'preview-' + sessionId + '.old'), { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -89,13 +91,13 @@ export async function clearBuilds(data) {
   }
   if (ids.size) log('Removed ' + ids.size + ' stale build container(s).');
   for (const entry of await readdir(data)) {
-    if (/^(work|staging)-[0-9a-f-]{36}$/.test(entry)) {
+    if (/^(work|staging)-[0-9a-f-]{36}$/.test(entry) || /^preview-[0-9a-f-]{36}\.old$/.test(entry)) {
       await rm(join(data, entry), { recursive: true, force: true });
     }
   }
 }
 
-async function publish(source, staging, release) {
+export async function publish(source, staging, release) {
   let files = 0;
   let bytes = 0;
 
@@ -116,10 +118,45 @@ async function publish(source, staging, release) {
   if (!(await lstat(source)).isDirectory()) throw new Error('Output must be a directory.');
   if (!(await lstat(join(source, 'index.html'))).isFile()) throw new Error('Output needs an index.html.');
   await copy(source, staging);
-  await rename(staging, release);
+
+  const previous = release + '.old';
+  await rm(previous, { recursive: true, force: true });
+  let moved = false;
+  try {
+    if (await lstat(release).then(() => true).catch(() => false)) {
+      await rename(release, previous);
+      moved = true;
+    }
+    await rename(staging, release);
+  } catch (error) {
+    if (moved) await rename(previous, release).catch(() => {});
+    throw error;
+  }
+  if (moved) await rm(previous, { recursive: true, force: true });
 }
 
-export async function buildSession({ session, project, data, git }) {
+export async function prepareWorkspace({ session, project, data, git, worktreePath }) {
+  const workspace = join(data, 'work-' + session.id);
+  if (session.source === 'worktree') {
+    if (!worktreePath) throw new Error('The watched worktree is not available.');
+    log('Syncing worktree for session ' + session.id + '.');
+    await syncWorktree(worktreePath, workspace);
+    return workspace;
+  }
+
+  await mkdir(workspace);
+  log('Fetching ' + project.repository + ' @ ' + session.sha.slice(0, 8) + ' for session ' + session.id + '.');
+  try {
+    await git(['init', '--quiet'], { cwd: workspace });
+    await git(['fetch', '--quiet', '--depth=1', '--no-tags', project.remote, session.sha], { cwd: workspace });
+    await git(['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', session.sha], { cwd: workspace });
+  } catch {
+    throw new Error('Could not retrieve the pinned commit from GitHub. It may no longer be available.');
+  }
+  return workspace;
+}
+
+export async function buildSession({ session, project, data, git, worktreePath }) {
   const workspace = join(data, 'work-' + session.id);
   const serverWorkspace = join(data, 'server-' + session.id);
   const staging = join(data, 'staging-' + session.id);
@@ -129,17 +166,9 @@ export async function buildSession({ session, project, data, git }) {
   let keepWorkspace = false;
 
   try {
-    await rm(release, { recursive: true, force: true });
+    await rm(release + '.old', { recursive: true, force: true });
     await rm(serverWorkspace, { recursive: true, force: true });
-    await mkdir(workspace);
-    log('Fetching ' + project.repository + ' @ ' + session.sha.slice(0, 8) + ' for session ' + session.id + '.');
-    try {
-      await git(['init', '--quiet'], { cwd: workspace });
-      await git(['fetch', '--quiet', '--depth=1', '--no-tags', project.remote, session.sha], { cwd: workspace });
-      await git(['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', session.sha], { cwd: workspace });
-    } catch {
-      throw new Error('Could not retrieve the pinned commit from GitHub. It may no longer be available.');
-    }
+    await prepareWorkspace({ session, project, data, git, worktreePath });
 
     // The workspace owner maps to root in the dedicated rootless engine.
     const hostData = process.env.VIBECHECK_HOST_DATA_DIR || process.env.SUPPORT_HOST_DATA_DIR || data;
