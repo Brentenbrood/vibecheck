@@ -14,6 +14,9 @@ import {
   createProjectStore, normalizeRepository, templateForRepository, validateProject,
 } from './projects.mjs';
 import { initializeSessions, previewAvailable, previewLifetime } from './sessions.mjs';
+import {
+  projectForRepository, readWorktree, resolveWorktreePath, resolveWorktreeRoot, scanWorktrees,
+} from './worktrees.mjs';
 
 const demo = process.argv.includes('--local-demo') ? await import('./demo-fixtures.mjs') : null;
 
@@ -81,6 +84,11 @@ if (token) {
 }
 const git = (args, options) => run('git', args, { ...options, env: gitEnv });
 await mkdir(data, { recursive: true });
+const worktreeRootValue = env('WORKTREE_ROOT');
+const worktreeRoot = await resolveWorktreeRoot(worktreeRootValue);
+if (worktreeRootValue && !worktreeRoot) {
+  logError('Worktree root is unavailable: ' + worktreeRootValue);
+}
 const db = new DatabaseSync(join(data, 'sessions.sqlite'));
 initializeSessions(db);
 projectStore = createProjectStore({ db, baseProjects });
@@ -215,23 +223,45 @@ function pump() {
       logError('Failed ' + describe(session) + ': repository is no longer configured.');
       continue;
     }
+    let worktreePath;
+    if (session.source === 'worktree') {
+      worktreePath = worktreeRoot ? resolveWorktreePath(worktreeRoot, session.worktree) : null;
+      if (!worktreePath) {
+        db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
+          .run('The watched worktree is no longer available.', session.id);
+        logError('Failed ' + describe(session) + ': worktree is no longer available.');
+        continue;
+      }
+    }
     db.prepare("UPDATE sessions SET status = 'building', error = NULL WHERE id = ?").run(session.id);
     active++;
     const started = Date.now();
     log('Building ' + describe(session) + '.');
-    (demo?.build ?? buildSession)({ session, project, data, git })
+    (demo?.build ?? buildSession)({ session, project, data, git, worktreePath })
       .then(async () => {
-        if (!sessionById.get(session.id)) {
+        const current = sessionById.get(session.id);
+        if (!current || current.status === 'expired') {
           await rm(join(data, 'preview-' + session.id), { recursive: true, force: true });
           await rm(join(data, 'server-' + session.id), { recursive: true, force: true });
           return;
         }
-        db.prepare("UPDATE sessions SET status = 'ready', expires = ? WHERE id = ?")
-          .run(Date.now() + previewLifetime, session.id);
+        const now = Date.now();
+        let branch = session.branch;
+        let sha = session.sha;
+        if (session.source === 'worktree' && worktreeRoot) {
+          const info = await readWorktree(worktreeRoot, session.worktree).catch(() => null);
+          if (info) {
+            branch = info.branch || branch;
+            sha = info.sha || sha;
+          }
+        }
+        db.prepare("UPDATE sessions SET status = 'ready', expires = ?, built = ?, branch = ?, sha = ? WHERE id = ?")
+          .run(now + previewLifetime, now, branch, sha, session.id);
         log('Ready ' + describe(session) + ' in ' + ((Date.now() - started) / 1000).toFixed(1) + 's.');
       })
       .catch(error => {
-        if (!sessionById.get(session.id)) return;
+        const current = sessionById.get(session.id);
+        if (!current || current.status === 'expired') return;
         const message = String(error?.message || error);
         db.prepare("UPDATE sessions SET status = 'failed', error = ? WHERE id = ?")
           .run(message, session.id);
@@ -457,8 +487,24 @@ async function handle(request, response) {
   }
   if (method === 'GET' && pathname === '/api/sessions') {
     return json(response, 200, db.prepare(`
-      SELECT id, project, branch, sha, status, created FROM sessions ORDER BY created DESC LIMIT 100
+      SELECT id, project, branch, sha, status, created, source, worktree, watch, retain, built
+      FROM sessions ORDER BY created DESC LIMIT 100
     `).all());
+  }
+  if (method === 'GET' && pathname === '/api/worktrees') {
+    if (!worktreeRoot) return json(response, 200, { configured: false, worktrees: [] });
+    const list = await scanWorktrees(worktreeRoot);
+    return json(response, 200, {
+      configured: true,
+      worktrees: list.map(info => {
+        const project = projectForRepository(projects, info.repository);
+        return {
+          id: info.id, name: info.name, branch: info.branch, sha: info.sha,
+          repository: info.repository, dirty: info.dirty, project,
+          projectName: project ? projects[project].name : null,
+        };
+      }),
+    });
   }
   const projectRoute = /^\/api\/projects\/([a-z0-9-]+)\/branches$/.exec(pathname);
   if (method === 'GET' && projectRoute && Object.hasOwn(projects, projectRoute[1])) {
@@ -492,6 +538,36 @@ async function handle(request, response) {
   }
   if (method === 'POST' && pathname === '/api/sessions') {
     const input = await readBody(request);
+    if (input.retain !== undefined && typeof input.retain !== 'boolean') {
+      throw new HttpError(400, 'Choose whether to retain the session.');
+    }
+    const retain = input.retain === true ? 1 : 0;
+    if (input.worktree !== undefined) {
+      if (input.project !== undefined || input.branch !== undefined) {
+        throw new HttpError(400, 'Choose either a branch or a worktree.');
+      }
+      if (!worktreeRoot) throw new HttpError(409, 'OpenCode worktrees are not configured.');
+      if (typeof input.worktree !== 'string') throw new HttpError(400, 'Choose a worktree.');
+      const info = await readWorktree(worktreeRoot, input.worktree);
+      if (!info) throw new HttpError(404, 'Worktree not found.');
+      const projectId = projectForRepository(projects, info.repository);
+      if (!projectId) {
+        throw new HttpError(409, 'No VibeCheck project matches '
+          + (info.repository || 'this worktree') + '. Add the project first.');
+      }
+      const existing = db.prepare(`SELECT id FROM sessions
+        WHERE source = 'worktree' AND worktree = ? AND status != 'expired'
+        ORDER BY created DESC LIMIT 1`).get(info.id);
+      if (existing) return json(response, 200, { id: existing.id, existing: true });
+      const id = randomUUID();
+      db.prepare(`INSERT INTO sessions
+        (id, project, repository, branch, sha, author, created, status, pr_url, description, source, worktree, watch, retain)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, 'worktree', ?, 1, ?)`)
+        .run(id, projectId, info.repository, info.branch, info.sha, author, Date.now(), info.id, retain);
+      log('Queued worktree ' + info.id + ' for session ' + id + '.');
+      pump();
+      return json(response, 201, { id });
+    }
     if (typeof input.project !== 'string' || !Object.hasOwn(projects, input.project)) throw new HttpError(404, 'Unknown project.');
     const project = projects[input.project];
     branchRequests.delete(project.remote);
@@ -499,9 +575,10 @@ async function handle(request, response) {
     if (!branch) throw new HttpError(404, 'Branch no longer exists.');
     const pr = await findPullRequest(project, branch.name);
     const id = randomUUID();
-    db.prepare(`INSERT INTO sessions (id, project, repository, branch, sha, author, created, status, pr_url, description)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
-      .run(id, input.project, project.repository, branch.name, branch.sha, author, Date.now(), pr.url ?? null, pr.description ?? null);
+    db.prepare(`INSERT INTO sessions
+      (id, project, repository, branch, sha, author, created, status, pr_url, description, retain)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
+      .run(id, input.project, project.repository, branch.name, branch.sha, author, Date.now(), pr.url ?? null, pr.description ?? null, retain);
     log('Queued ' + describe({ id, project: input.project, branch: branch.name, sha: branch.sha }) + '.');
     pump();
     return json(response, 201, { id });
