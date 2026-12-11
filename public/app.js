@@ -330,17 +330,29 @@ async function loadHistory() {
 
 function previewMessage(session) {
   const elapsed = Math.max(0, Math.floor((Date.now() - session.created) / 1000));
+  const watched = session.source === 'worktree';
   switch (session.status) {
     case 'queued': return 'Waiting for a build slot… ' + elapsed + 's';
-    case 'building': return 'Building the pinned commit… ' + elapsed + 's';
-    case 'failed': return 'Build failed. Review the error log below, then rebuild.';
+    case 'building': return watched
+      ? 'Building the watched worktree… ' + elapsed + 's'
+      : 'Building the pinned commit… ' + elapsed + 's';
+    case 'failed': return session.built
+      ? 'Latest build failed. Showing the last successful preview.'
+      : 'Build failed. Review the error log below, then rebuild.';
     case 'expired': return 'Preview expired. Rebuild this commit to run it again.';
     default: return 'Preview unavailable. Rebuild this commit to run it again.';
   }
 }
 
+function previewSource(session) {
+  if (!session.preview) return null;
+  if (!session.built) return session.preview;
+  return session.preview + (session.preview.includes('?') ? '&' : '?') + 'v=' + session.built;
+}
+
 function renderPreview(session) {
-  const hasPreview = Boolean(session.preview);
+  const source = previewSource(session);
+  const hasPreview = Boolean(source);
   el('open').hidden = !hasPreview;
   el('reload-preview').hidden = !hasPreview;
   el('fullscreen').hidden = !hasPreview || !document.fullscreenEnabled;
@@ -357,13 +369,14 @@ function renderPreview(session) {
     return;
   }
   el('open').href = session.preview;
-  if (frame?.src === session.preview) return;
+  if (frame?.dataset.source === source) return;
   frame?.remove();
   frame = document.createElement('iframe');
   frame.title = 'Application preview';
   frame.allowFullscreen = true;
+  frame.dataset.source = source;
   frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
-  frame.src = session.preview;
+  frame.src = source;
   el('viewport').append(frame);
 }
 
@@ -383,18 +396,30 @@ function show(session) {
   const changed = current?.id !== session.id;
   current = session;
   const name = projectName(session.project);
+  const revision = session.source === 'worktree' ? (session.worktree || 'worktree') : session.branch;
   el('session').hidden = false;
   el('sidebar-empty').hidden = true;
   el('history').value = session.id;
-  el('build-button').textContent = 'Build latest';
-  el('revision').textContent = name + ' / ' + session.branch;
+  el('build-button').textContent = el('source').value === 'worktree' ? 'Watch worktree' : 'Build latest';
+  el('revision').textContent = name + ' / ' + revision;
   const badge = el('status-badge');
   badge.className = 'status-badge status-' + session.status;
   badge.textContent = statusLabels[session.status] || session.status;
   el('copy-sha').textContent = session.sha.slice(0, 8);
   el('created').textContent = formatRelative(session.created);
   el('metadata').textContent = 'Session ' + session.id;
-  el('toolbar-title').textContent = name + ' / ' + session.branch;
+  if (session.source === 'worktree') {
+    el('watch-info').hidden = false;
+    el('watch-info').textContent = (session.watch && session.status !== 'expired' ? 'Watching ' : 'Watch stopped · ')
+      + (session.worktree || 'worktree')
+      + (session.built ? ' · last deployed ' + formatRelative(session.built) : '');
+  } else {
+    el('watch-info').hidden = !session.built;
+    el('watch-info').textContent = session.built ? 'Last deployed ' + formatRelative(session.built) : '';
+  }
+  el('session-retain').checked = Boolean(session.retain);
+  el('session-retain').disabled = session.status === 'expired';
+  el('toolbar-title').textContent = name + ' / ' + revision;
   el('toolbar-sub').textContent = session.sha.slice(0, 8) + ' · ' + (statusLabels[session.status] || session.status);
   el('pr').hidden = !session.pr_url;
   if (session.pr_url) el('pr').href = session.pr_url;
@@ -823,6 +848,24 @@ act('feedback-form', 'submit', async () => {
 });
 act('retry', 'click', () => update('rebuild', {}));
 act('delete-session', 'click', deleteCurrent);
+el('session-retain').addEventListener('change', async () => {
+  if (!current) return;
+  const retain = el('session-retain').checked;
+  if (!retain && current.expires != null && current.expires <= Date.now()
+    && !confirm('This session is already past seven days and will expire now. Continue?')) {
+    el('session-retain').checked = true;
+    return;
+  }
+  const view = viewRequest;
+  try {
+    await api('sessions/' + current.id + '/retain', { retain });
+    if (view === viewRequest) await refresh(current.id, view);
+    notice(retain ? 'Session retained.' : 'Session retention removed.', true);
+  } catch (error) {
+    el('session-retain').checked = !retain;
+    notice(error.message);
+  }
+});
 el('reload-preview').addEventListener('click', () => {
   if (!frame || !current?.preview) return;
   const target = frame;
@@ -938,7 +981,7 @@ setInterval(() => {
   el('created').textContent = formatRelative(current.created);
   const building = current.status === 'queued' || current.status === 'building';
   if (building) el('preview-state').textContent = previewMessage(current);
-  const interval = building ? 1500 : 4000;
+  const interval = current.watch ? 2000 : (building ? 1500 : 4000);
   if (polling || Date.now() - lastPoll < interval) return;
   lastPoll = Date.now();
   polling = true;
